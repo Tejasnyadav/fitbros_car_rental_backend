@@ -35,6 +35,8 @@ import {
   confirmCashPayment,
   markPaymentReceived,
   startTrip,
+  extendTrip,
+  markTripExtensionPaid,
   endTrip,
   closeBooking,
   getUserNotifications,
@@ -106,6 +108,8 @@ app.post('/api/admin/bookings/:id/reject', authenticateAdminJWT, rejectBooking);
 app.post('/api/admin/bookings/:id/confirm-cash', authenticateAdminJWT, confirmCashPayment);
 app.post('/api/admin/bookings/:id/mark-paid', authenticateAdminJWT, markPaymentReceived);
 app.post('/api/admin/bookings/:id/start-trip', authenticateAdminJWT, startTrip);
+app.post('/api/admin/bookings/:id/extend-trip', authenticateAdminJWT, extendTrip);
+app.post('/api/admin/bookings/:id/extensions/:extensionId/mark-paid', authenticateAdminJWT, markTripExtensionPaid);
 app.post('/api/admin/bookings/:id/end-trip', authenticateAdminJWT, endTrip);
 app.post('/api/admin/bookings/:id/close', authenticateAdminJWT, closeBooking);
 

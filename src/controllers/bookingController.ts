@@ -257,7 +257,8 @@ export const getBookingById = async (req: AuthenticatedRequest, res: Response) =
         documents: true,
         agreement: true,
         payment: true,
-        invoice: true
+        invoice: true,
+        extensions: { orderBy: { createdAt: 'asc' } }
       }
     });
 
@@ -834,6 +835,130 @@ export const startTrip = async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('Start Trip Error:', error);
     return res.status(500).json({ message: 'Failed to start trip.' });
+  }
+};
+
+export const extendTrip = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const additionalDays: unknown = req.body?.additionalDays;
+
+    if (!Number.isInteger(additionalDays) || (additionalDays as number) < 1 || (additionalDays as number) > 365) {
+      return res.status(400).json({ message: 'Additional days must be a whole number between 1 and 365.' });
+    }
+
+    const result = await prisma.$transaction(async (transaction) => {
+      const booking = await transaction.booking.findUnique({
+        where: { id },
+        include: { car: true }
+      });
+
+      if (!booking) {
+        return { error: { status: 404, message: 'Booking not found.' } };
+      }
+
+      if (booking.status !== 'ACTIVE') {
+        return { error: { status: 400, message: 'Only ACTIVE trips can be extended.' } };
+      }
+
+      const extendedToDate = new Date(booking.toDate.getTime() + (additionalDays as number) * DAY_IN_MILLISECONDS);
+      const conflict = await transaction.booking.findFirst({
+        where: {
+          carId: booking.carId,
+          ...getReservationOverlapWhere(booking.toDate, extendedToDate, new Date(), booking.id)
+        },
+        select: { id: true }
+      });
+
+      if (conflict) {
+        return {
+          error: {
+            status: 409,
+            message: 'The car has another reservation during the requested extension period.'
+          }
+        };
+      }
+
+      const subtotal = roundCurrency(booking.car.pricePerDay * (additionalDays as number));
+      const taxAmount = roundCurrency(subtotal * 0.05);
+      const totalAmount = roundCurrency(subtotal + taxAmount);
+      const extension = await transaction.bookingExtension.create({
+        data: {
+          bookingId: booking.id,
+          previousToDate: booking.toDate,
+          extendedToDate,
+          additionalDays: additionalDays as number,
+          dailyRate: booking.car.pricePerDay,
+          subtotal,
+          taxAmount,
+          totalAmount
+        }
+      });
+      const updatedBooking = await transaction.booking.update({
+        where: { id: booking.id },
+        data: { toDate: extendedToDate },
+        include: {
+          car: true,
+          payment: true,
+          invoice: true,
+          extensions: { orderBy: { createdAt: 'asc' } }
+        }
+      });
+
+      return { booking: updatedBooking, extension };
+    });
+
+    if ('error' in result && result.error) {
+      return res.status(result.error.status).json({ message: result.error.message });
+    }
+
+    return res.status(200).json({
+      message: `Trip extended by ${result.extension.additionalDays} day(s). Collect ₹${result.extension.totalAmount.toFixed(2)} separately.`,
+      booking: result.booking,
+      extension: result.extension
+    });
+  } catch (error: unknown) {
+    console.error('Extend Trip Error:', error);
+    return res.status(500).json({ message: 'Failed to extend trip.' });
+  }
+};
+
+export const markTripExtensionPaid = async (req: Request, res: Response) => {
+  try {
+    const { id, extensionId } = req.params;
+    const method: unknown = req.body?.method;
+    const validMethods = ['Cash', 'UPI', 'Card', 'NetBanking', 'Wallet', 'EMI', 'PayLater', 'Other'];
+
+    if (typeof method !== 'string' || !validMethods.includes(method)) {
+      return res.status(400).json({ message: 'Select a valid payment method for the extension charge.' });
+    }
+
+    const extension = await prisma.bookingExtension.findFirst({
+      where: { id: extensionId, bookingId: id }
+    });
+    if (!extension) {
+      return res.status(404).json({ message: 'Trip extension not found.' });
+    }
+    if (extension.paymentStatus === 'PAID') {
+      return res.status(409).json({ message: 'This trip extension has already been marked as paid.' });
+    }
+
+    const updated = await prisma.bookingExtension.updateMany({
+      where: { id: extension.id, paymentStatus: 'DUE' },
+      data: {
+        paymentStatus: 'PAID',
+        paymentMethod: method,
+        paidAt: new Date()
+      }
+    });
+    if (updated.count === 0) {
+      return res.status(409).json({ message: 'This trip extension has already been marked as paid.' });
+    }
+
+    return res.status(200).json({ message: 'Extension charge marked as paid.' });
+  } catch (error: unknown) {
+    console.error('Mark Trip Extension Paid Error:', error);
+    return res.status(500).json({ message: 'Failed to update extension payment status.' });
   }
 };
 

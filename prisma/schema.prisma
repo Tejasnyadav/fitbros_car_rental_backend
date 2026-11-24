@@ -33,6 +33,11 @@ enum PaymentStatus {
   FAILED
 }
 
+enum ExtensionPaymentStatus {
+  DUE
+  PAID
+}
+
 model User {
   id        String    @id @default(auto()) @map("_id") @db.ObjectId
   name      String
@@ -66,29 +71,50 @@ model Car {
 }
 
 model Booking {
-  id             String        @id @default(auto()) @map("_id") @db.ObjectId
-  userId         String        @db.ObjectId
-  user           User          @relation(fields: [userId], references: [id])
-  carId          String        @db.ObjectId
-  car            Car           @relation(fields: [carId], references: [id])
+  id             String             @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String             @db.ObjectId
+  user           User               @relation(fields: [userId], references: [id])
+  carId          String             @db.ObjectId
+  car            Car                @relation(fields: [carId], references: [id])
   fromDate       DateTime
   toDate         DateTime
   destination    String
   purpose        String
   members        Int
   pickupLocation String
-  discountType   String?       @default("NONE")
-  discountValue  Float?        @default(0)
-  discountAmount Float?        @default(0)
-  status         BookingStatus @default(PENDING_ADMIN_APPROVAL)
+  discountType   String?            @default("NONE")
+  discountValue  Float?             @default(0)
+  discountAmount Float?             @default(0)
+  status         BookingStatus      @default(PENDING_ADMIN_APPROVAL)
   documents      Document?
   agreement      Agreement?
   payment        Payment?
   invoice        Invoice?
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  extensions     BookingExtension[]
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
 
   @@map("bookings")
+}
+
+model BookingExtension {
+  id             String                 @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId      String                 @db.ObjectId
+  booking        Booking                @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  previousToDate DateTime
+  extendedToDate DateTime
+  additionalDays Int
+  dailyRate      Float
+  subtotal       Float
+  taxAmount      Float
+  totalAmount    Float
+  paymentStatus  ExtensionPaymentStatus @default(DUE)
+  paymentMethod  String?
+  paidAt         DateTime?
+  createdAt      DateTime               @default(now())
+
+  @@index([bookingId, createdAt])
+  @@map("booking_extensions")
 }
 
 model Document {
