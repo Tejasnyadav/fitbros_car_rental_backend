@@ -85,10 +85,12 @@ model Booking {
   discountType   String?            @default("NONE")
   discountValue  Float?             @default(0)
   discountAmount Float?             @default(0)
+  advanceAmount  Float?
   status         BookingStatus      @default(PENDING_ADMIN_APPROVAL)
   documents      Document?
   agreement      Agreement?
   payment        Payment?
+  balancePayment BalancePayment?
   invoice        Invoice?
   extensions     BookingExtension[]
   createdAt      DateTime           @default(now())
@@ -149,6 +151,27 @@ model Payment {
   createdAt DateTime      @default(now())
 
   @@map("payments")
+}
+
+model BalancePayment {
+  id                String        @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId         String        @unique @db.ObjectId
+  booking           Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  amount            Float
+  subtotal          Float?
+  discountAmount    Float?
+  taxAmount          Float?
+  totalAmount       Float?
+  dailyRate         Float?
+  rentalDays        Int?
+  method            String?
+  status            PaymentStatus @default(PENDING)
+  razorpayOrderId   String?
+  razorpayPaymentId String?
+  createdAt         DateTime      @default(now())
+  paidAt            DateTime?
+
+  @@map("balance_payments")
 }
 
 model Invoice {

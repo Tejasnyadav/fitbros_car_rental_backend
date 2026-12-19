@@ -44,6 +44,10 @@ import {
   createRazorpayOrder,
   verifyRazorpayPayment,
   setBookingDiscount,
+  setBookingAdvance,
+  markBalancePaymentReceived,
+  createBalanceRazorpayOrder,
+  verifyBalanceRazorpayPayment,
   exportMonthlyInvoices
 } from './controllers/bookingController';
 
@@ -88,6 +92,8 @@ app.get('/api/bookings/:id', authenticateAnyJWT, getBookingById);
 app.post('/api/bookings/:id/payment', authenticateJWT, requireRole(['CUSTOMER']), processPayment);
 app.post('/api/bookings/:id/razorpay-order', authenticateJWT, requireRole(['CUSTOMER']), createRazorpayOrder);
 app.post('/api/bookings/:id/verify-payment', authenticateJWT, requireRole(['CUSTOMER']), verifyRazorpayPayment);
+app.post('/api/bookings/:id/balance/razorpay-order', authenticateJWT, requireRole(['CUSTOMER']), createBalanceRazorpayOrder);
+app.post('/api/bookings/:id/balance/verify-payment', authenticateJWT, requireRole(['CUSTOMER']), verifyBalanceRazorpayPayment);
 
 // 4. Notifications
 app.get('/api/notifications/user', authenticateJWT, requireRole(['CUSTOMER']), getUserNotifications);
@@ -102,6 +108,8 @@ app.delete('/api/admin/cars/:id', authenticateAdminJWT, deleteCar);
 app.get('/api/admin/bookings', authenticateAdminJWT, getAllBookingsForAdmin);
 app.get('/api/admin/invoices/export', authenticateAdminJWT, exportMonthlyInvoices);
 app.put('/api/admin/bookings/:id/discount', authenticateAdminJWT, setBookingDiscount);
+app.put('/api/admin/bookings/:id/advance', authenticateAdminJWT, setBookingAdvance);
+app.post('/api/admin/bookings/:id/balance/mark-paid', authenticateAdminJWT, markBalancePaymentReceived);
 app.delete('/api/admin/bookings/:id', authenticateAdminJWT, deleteBooking);
 app.post('/api/admin/bookings/:id/approve', authenticateAdminJWT, approveBooking);
 app.post('/api/admin/bookings/:id/reject', authenticateAdminJWT, rejectBooking);

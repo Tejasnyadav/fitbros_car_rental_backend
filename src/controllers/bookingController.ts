@@ -50,6 +50,32 @@ const getInvoiceData = (amounts: ReturnType<typeof calculateBookingAmounts>) => 
   rentalDays: amounts.days
 });
 
+const getBalanceInvoiceData = (
+  balancePayment: {
+    subtotal: number | null;
+    discountAmount: number | null;
+    taxAmount: number | null;
+    totalAmount: number | null;
+    dailyRate: number | null;
+    rentalDays: number | null;
+  },
+  fallback: ReturnType<typeof calculateBookingAmounts>
+) => balancePayment.totalAmount !== null
+  && balancePayment.subtotal !== null
+  && balancePayment.discountAmount !== null
+  && balancePayment.taxAmount !== null
+  && balancePayment.dailyRate !== null
+  && balancePayment.rentalDays !== null
+  ? {
+      subtotal: balancePayment.subtotal,
+      discountAmount: balancePayment.discountAmount,
+      taxAmount: balancePayment.taxAmount,
+      totalAmount: balancePayment.totalAmount,
+      dailyRate: balancePayment.dailyRate,
+      rentalDays: balancePayment.rentalDays
+    }
+  : getInvoiceData(fallback);
+
 const calculateBookingAmountsForBooking = (booking: {
   car: { pricePerDay: number };
   fromDate: Date;
@@ -68,6 +94,39 @@ const calculateBookingAmountsForBooking = (booking: {
     discountType,
     booking.discountValue
   );
+};
+
+const getInitialPaymentAmount = (
+  booking: { advanceAmount: number | null },
+  totalAmount: number
+) => booking.advanceAmount ?? totalAmount;
+
+const getBalancePaymentAmount = (
+  booking: { advanceAmount: number | null },
+  totalAmount: number
+) => roundCurrency(Math.max(0, totalAmount - getInitialPaymentAmount(booking, totalAmount)));
+
+const getBalancePaymentCreate = (
+  booking: { advanceAmount: number | null },
+  amounts: ReturnType<typeof calculateBookingAmounts>
+) => {
+  const amount = getBalancePaymentAmount(booking, amounts.totalAmount);
+  return amount > 0
+    ? {
+        balancePayment: {
+          create: {
+            amount,
+            subtotal: amounts.subtotal,
+            discountAmount: amounts.discountAmount,
+            taxAmount: amounts.taxAmount,
+            totalAmount: amounts.totalAmount,
+            dailyRate: amounts.dailyRate,
+            rentalDays: amounts.days,
+            status: 'PENDING' as const
+          }
+        }
+      }
+    : {};
 };
 
 const createInvoiceNumber = () => `INV-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -257,6 +316,7 @@ export const getBookingById = async (req: AuthenticatedRequest, res: Response) =
         documents: true,
         agreement: true,
         payment: true,
+        balancePayment: true,
         invoice: true,
         extensions: { orderBy: { createdAt: 'asc' } }
       }
@@ -292,6 +352,7 @@ export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Respo
         car: true,
         user: { select: { id: true, name: true, email: true, phone: true } },
         payment: true,
+        balancePayment: true,
         invoice: true
       },
       orderBy: { createdAt: 'desc' }
@@ -318,6 +379,7 @@ export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Resp
         car: true,
         user: { select: { id: true, name: true, email: true, phone: true } },
         payment: true,
+        balancePayment: true,
         invoice: true
       },
       orderBy: { fromDate: 'desc' }
@@ -401,7 +463,8 @@ export const exportMonthlyInvoices = async (req: Request, res: Response) => {
             include: {
               user: { select: { name: true, email: true } },
               car: { select: { name: true, pricePerDay: true } },
-              payment: true
+              payment: true,
+              balancePayment: true
             }
           }
         },
@@ -417,7 +480,8 @@ export const exportMonthlyInvoices = async (req: Request, res: Response) => {
             include: {
               user: { select: { name: true, email: true } },
               car: { select: { name: true, pricePerDay: true } },
-              invoice: true
+              invoice: true,
+              balancePayment: true
             }
           }
         }
@@ -443,11 +507,15 @@ export const exportMonthlyInvoices = async (req: Request, res: Response) => {
         discountValue: number | null;
         user: { name: string; email: string };
         car: { name: string; pricePerDay: number };
+        balancePayment: { amount: number; method: string | null; status: string } | null;
       };
       payment: { createdAt: Date; status: string; method: string; amount: number };
     };
     const invoiceRecords: InvoiceExportRecord[] = issuedInvoices
-      .filter(invoice => invoice.booking.payment?.status === 'COMPLETED')
+      .filter(invoice =>
+        invoice.booking.payment?.status === 'COMPLETED'
+        && (!invoice.booking.balancePayment || invoice.booking.balancePayment.status === 'COMPLETED')
+      )
       .map(invoice => ({
         invoice,
         booking: invoice.booking,
@@ -456,7 +524,13 @@ export const exportMonthlyInvoices = async (req: Request, res: Response) => {
     const invoiceIds = new Set(invoiceRecords.map(record => record.invoice.id));
     for (const payment of legacyPayments) {
       const invoice = payment.booking.invoice;
-      if (payment.status === 'COMPLETED' && invoice && !invoice.issuedAt && !invoiceIds.has(invoice.id)) {
+      if (
+        payment.status === 'COMPLETED'
+        && (!payment.booking.balancePayment || payment.booking.balancePayment.status === 'COMPLETED')
+        && invoice
+        && !invoice.issuedAt
+        && !invoiceIds.has(invoice.id)
+      ) {
         invoiceRecords.push({ invoice, booking: payment.booking, payment });
         invoiceIds.add(invoice.id);
       }
@@ -496,8 +570,10 @@ export const exportMonthlyInvoices = async (req: Request, res: Response) => {
         subtotal,
         discount,
         tax,
-        payment.amount,
-        payment.method,
+        roundCurrency(payment.amount + (booking.balancePayment?.status === 'COMPLETED' ? booking.balancePayment.amount : 0)),
+        booking.balancePayment?.status === 'COMPLETED' && booking.balancePayment.method
+          ? `${payment.method} + ${booking.balancePayment.method}`
+          : payment.method,
         payment.status
       ]);
     }
@@ -568,6 +644,12 @@ export const setBookingDiscount = async (req: Request, res: Response) => {
     if (discountType === 'FIXED' && discountValue > amounts.subtotal) {
       return res.status(400).json({ message: 'Fixed discount cannot exceed the rental subtotal.' });
     }
+    if (booking.advanceAmount !== null) {
+      const remainingAmount = roundCurrency(amounts.totalAmount - booking.advanceAmount);
+      if (remainingAmount < 0 || (remainingAmount > 0 && remainingAmount < 1)) {
+        return res.status(400).json({ message: 'The discounted total must be at least ₹1 above the current advance, or exactly match it.' });
+      }
+    }
 
     const updated = await prisma.booking.update({
       where: { id },
@@ -578,6 +660,65 @@ export const setBookingDiscount = async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('Set Booking Discount Error:', error);
     return res.status(500).json({ message: 'Failed to save booking discount.' });
+  }
+};
+
+export const setBookingAdvance = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { advanceAmount } = req.body as { advanceAmount?: unknown };
+
+    if (advanceAmount !== null && (
+      typeof advanceAmount !== 'number'
+      || !Number.isFinite(advanceAmount)
+      || advanceAmount <= 0
+      || Math.abs(advanceAmount - roundCurrency(advanceAmount)) > 0.000001
+    )) {
+      return res.status(400).json({ message: 'Advance must be a positive INR amount, or null to require full payment.' });
+    }
+
+    const booking = await prisma.booking.findUnique({
+      where: { id },
+      include: { car: true, payment: true }
+    });
+    if (!booking) {
+      return res.status(404).json({ message: 'Booking not found.' });
+    }
+    if (booking.status !== 'PENDING_ADMIN_APPROVAL' || booking.payment) {
+      return res.status(400).json({ message: 'Advance payment can only be set before approval and before payment begins.' });
+    }
+
+    const amounts = calculateBookingAmountsForBooking(booking);
+    if (advanceAmount !== null) {
+      const remainingAmount = roundCurrency(amounts.totalAmount - advanceAmount);
+      if (remainingAmount < 0) {
+        return res.status(400).json({ message: 'Advance cannot exceed the final discounted, tax-inclusive booking total.' });
+      }
+      if (remainingAmount > 0 && remainingAmount < 1) {
+        return res.status(400).json({ message: 'The remaining balance must be at least ₹1 for online payment.' });
+      }
+    }
+
+    const updated = await prisma.booking.update({
+      where: { id },
+      data: { advanceAmount },
+      include: { car: true, payment: true, balancePayment: true, invoice: true }
+    });
+
+    return res.status(200).json({
+      message: advanceAmount === null
+        ? 'Full payment before the trip is required.'
+        : 'Advance amount saved. The remaining balance will be due after the trip is completed.',
+      booking: updated,
+      amounts: {
+        totalAmount: amounts.totalAmount,
+        advanceAmount: advanceAmount ?? amounts.totalAmount,
+        balanceAmount: roundCurrency(amounts.totalAmount - (advanceAmount ?? amounts.totalAmount))
+      }
+    });
+  } catch (error: unknown) {
+    console.error('Set Booking Advance Error:', error);
+    return res.status(500).json({ message: 'Failed to save the advance amount.' });
   }
 };
 
@@ -619,6 +760,7 @@ export const deleteBooking = async (req: Request, res: Response) => {
       prisma.document.deleteMany({ where: { bookingId: id } }),
       prisma.agreement.deleteMany({ where: { bookingId: id } }),
       prisma.payment.deleteMany({ where: { bookingId: id } }),
+      prisma.balancePayment.deleteMany({ where: { bookingId: id } }),
       prisma.invoice.deleteMany({ where: { bookingId: id } }),
       prisma.booking.delete({ where: { id } })
     ]);
@@ -663,11 +805,12 @@ export const processPayment = async (req: AuthenticatedRequest, res: Response) =
     }
 
     const amounts = calculateBookingAmountsForBooking(booking);
+    const initialPaymentAmount = getInitialPaymentAmount(booking, amounts.totalAmount);
     const payment = await prisma.payment.create({
       data: {
         bookingId: id,
         method,
-        amount: amounts.totalAmount,
+        amount: initialPaymentAmount,
         status: 'PENDING'
       }
     });
@@ -710,6 +853,8 @@ export const confirmCashPayment = async (req: Request, res: Response) => {
     }
 
     const amounts = calculateBookingAmountsForBooking(booking);
+    const initialPaymentAmount = getInitialPaymentAmount(booking, amounts.totalAmount);
+    const balancePaymentAmount = getBalancePaymentAmount(booking, amounts.totalAmount);
 
     const updated = await prisma.booking.update({
       where: { id },
@@ -717,11 +862,12 @@ export const confirmCashPayment = async (req: Request, res: Response) => {
         status: 'CONFIRMED',
         payment: {
           update: {
-            amount: amounts.totalAmount,
+            amount: initialPaymentAmount,
             status: 'COMPLETED'
           }
         },
-        ...(!booking.invoice && {
+        ...getBalancePaymentCreate(booking, amounts),
+        ...(balancePaymentAmount === 0 && !booking.invoice && {
           invoice: {
             create: {
               invoiceNumber: createInvoiceNumber(),
@@ -730,7 +876,7 @@ export const confirmCashPayment = async (req: Request, res: Response) => {
           }
         })
       },
-      include: { payment: true, invoice: true }
+      include: { payment: true, balancePayment: true, invoice: true }
     });
 
     return res.status(200).json({ message: 'Cash payment confirmed. Booking status updated to Confirmed.', booking: updated });
@@ -773,8 +919,8 @@ export const markPaymentReceived = async (req: Request, res: Response) => {
     }
 
     const amounts = calculateBookingAmountsForBooking(booking);
-    const invoiceNumber = booking.invoice?.invoiceNumber
-      || createInvoiceNumber();
+    const initialPaymentAmount = getInitialPaymentAmount(booking, amounts.totalAmount);
+    const balancePaymentAmount = getBalancePaymentAmount(booking, amounts.totalAmount);
 
     const updated = await prisma.booking.update({
       where: { id },
@@ -784,24 +930,25 @@ export const markPaymentReceived = async (req: Request, res: Response) => {
           ? {
               update: {
                 method,
-                amount: amounts.totalAmount,
+                amount: initialPaymentAmount,
                 status: 'COMPLETED'
               }
             }
           : {
               create: {
                 method,
-                amount: amounts.totalAmount,
+                amount: initialPaymentAmount,
                 status: 'COMPLETED'
               }
             },
-        ...(!booking.invoice && {
+        ...getBalancePaymentCreate(booking, amounts),
+        ...(balancePaymentAmount === 0 && !booking.invoice && {
           invoice: {
-            create: { invoiceNumber, ...getInvoiceData(amounts) }
+            create: { invoiceNumber: createInvoiceNumber(), ...getInvoiceData(amounts) }
           }
         })
       },
-      include: { payment: true, invoice: true }
+      include: { payment: true, balancePayment: true, invoice: true }
     });
 
     return res.status(200).json({
@@ -1176,7 +1323,8 @@ export const createRazorpayOrder = async (req: AuthenticatedRequest, res: Respon
       return res.status(500).json({ message: razorpayConfigError });
     }
 
-    const totalAmount = calculateBookingAmountsForBooking(booking).totalAmount;
+    const amounts = calculateBookingAmountsForBooking(booking);
+    const totalAmount = getInitialPaymentAmount(booking, amounts.totalAmount);
 
     // Razorpay orders expect the amount in paise (1 INR = 100 Paise)
     const amountInPaise = Math.round(totalAmount * 100);
@@ -1264,6 +1412,8 @@ export const verifyRazorpayPayment = async (req: AuthenticatedRequest, res: Resp
     }
 
     const amounts = calculateBookingAmountsForBooking(booking);
+    const initialPaymentAmount = getInitialPaymentAmount(booking, amounts.totalAmount);
+    const balancePaymentAmount = getBalancePaymentAmount(booking, amounts.totalAmount);
 
     let resolvedPaymentMethod = normalizeRazorpayMethod(payment_method || method || paymentMethod);
 
@@ -1283,18 +1433,21 @@ export const verifyRazorpayPayment = async (req: AuthenticatedRequest, res: Resp
         payment: {
           create: {
             method: resolvedPaymentMethod,
-            amount: amounts.totalAmount,
+            amount: initialPaymentAmount,
             status: 'COMPLETED'
           }
         },
-        invoice: {
+        ...getBalancePaymentCreate(booking, amounts),
+        ...(balancePaymentAmount === 0 && {
+          invoice: {
           create: {
             invoiceNumber: createInvoiceNumber(),
             ...getInvoiceData(amounts)
           }
-        }
+          }
+        })
       },
-      include: { payment: true, invoice: true }
+      include: { payment: true, balancePayment: true, invoice: true }
     });
 
     if (updated.payment) {
@@ -1314,5 +1467,207 @@ export const verifyRazorpayPayment = async (req: AuthenticatedRequest, res: Resp
   } catch (error: any) {
     console.error('Verify Razorpay Payment Error:', error);
     return res.status(500).json({ message: 'Failed to verify payment.' });
+  }
+};
+
+export const createBalanceRazorpayOrder = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user?.id.toString();
+    if (!userId) return res.status(401).json({ message: 'User unauthorized.' });
+
+    const booking = await prisma.booking.findUnique({
+      where: { id },
+      include: { balancePayment: true }
+    });
+    if (!booking) return res.status(404).json({ message: 'Booking not found.' });
+    if (booking.userId !== userId) return res.status(403).json({ message: 'Access denied.' });
+    if (booking.status !== 'COMPLETED' && booking.status !== 'CLOSED') {
+      return res.status(400).json({ message: 'The remaining balance can only be paid after the trip is completed.' });
+    }
+    if (!booking.balancePayment || booking.balancePayment.status !== 'PENDING') {
+      return res.status(409).json({ message: 'There is no outstanding balance for this booking.' });
+    }
+
+    const razorpayConfigError = getRazorpayConfigError();
+    if (razorpayConfigError) {
+      return res.status(500).json({ message: razorpayConfigError });
+    }
+
+    const amountInPaise = Math.round(booking.balancePayment.amount * 100);
+    if (amountInPaise < 100) {
+      return res.status(400).json({ message: 'Balance payments must be at least ₹1. Please contact the admin to arrange payment.' });
+    }
+
+    const order = await razorpay.orders.create({
+      amount: amountInPaise,
+      currency: 'INR',
+      receipt: `${booking.id}-balance`
+    });
+
+    await prisma.balancePayment.update({
+      where: { id: booking.balancePayment.id },
+      data: { razorpayOrderId: order.id }
+    });
+
+    return res.status(200).json({
+      orderId: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      keyId: razorpayKeyId,
+      mode: razorpayMode
+    });
+  } catch (error: unknown) {
+    console.error('Create Balance Razorpay Order Error:', error);
+    return res.status(500).json({ message: 'Failed to initiate balance payment.' });
+  }
+};
+
+export const verifyBalanceRazorpayPayment = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user?.id.toString();
+    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body as {
+      razorpay_payment_id?: unknown;
+      razorpay_order_id?: unknown;
+      razorpay_signature?: unknown;
+    };
+
+    if (!userId) return res.status(401).json({ message: 'User unauthorized.' });
+    if (typeof razorpay_payment_id !== 'string' || typeof razorpay_order_id !== 'string' || typeof razorpay_signature !== 'string') {
+      return res.status(400).json({ message: 'Missing Razorpay payment parameters.' });
+    }
+
+    const booking = await prisma.booking.findUnique({
+      where: { id },
+      include: { car: true, invoice: true, balancePayment: true }
+    });
+    if (!booking) return res.status(404).json({ message: 'Booking not found.' });
+    if (booking.userId !== userId) return res.status(403).json({ message: 'Access denied.' });
+    if (booking.status !== 'COMPLETED' && booking.status !== 'CLOSED') {
+      return res.status(400).json({ message: 'The remaining balance can only be paid after the trip is completed.' });
+    }
+    if (!booking.balancePayment || booking.balancePayment.status !== 'PENDING') {
+      return res.status(409).json({ message: 'There is no outstanding balance for this booking.' });
+    }
+    if (booking.balancePayment.razorpayOrderId !== razorpay_order_id) {
+      return res.status(400).json({ message: 'Razorpay order does not match the outstanding balance.' });
+    }
+
+    const keySecret = process.env.RAZORPAY_KEY_SECRET || '';
+    if (!keySecret) {
+      return res.status(500).json({ message: 'Razorpay secret is missing. Check the backend environment configuration.' });
+    }
+
+    const hmac = crypto.createHmac('sha256', keySecret);
+    hmac.update(`${razorpay_order_id}|${razorpay_payment_id}`);
+    const generatedSignature = hmac.digest('hex');
+    if (generatedSignature !== razorpay_signature) {
+      return res.status(400).json({ message: 'Payment signature verification failed.' });
+    }
+
+    const [orderDetails, paymentDetails] = await Promise.all([
+      razorpay.orders.fetch(razorpay_order_id),
+      razorpay.payments.fetch(razorpay_payment_id)
+    ]);
+    const expectedAmount = Math.round(booking.balancePayment.amount * 100);
+    if (orderDetails.amount !== expectedAmount || orderDetails.currency !== 'INR'
+      || paymentDetails.order_id !== razorpay_order_id || paymentDetails.amount !== expectedAmount
+      || paymentDetails.currency !== 'INR'
+      || paymentDetails.status !== 'captured') {
+      return res.status(400).json({ message: 'Razorpay payment does not match the outstanding balance.' });
+    }
+
+    const amounts = calculateBookingAmountsForBooking(booking);
+    const method = normalizeRazorpayMethod(paymentDetails.method);
+    const result = await prisma.$transaction(async (transaction) => {
+      const updated = await transaction.balancePayment.updateMany({
+        where: {
+          id: booking.balancePayment!.id,
+          status: 'PENDING',
+          razorpayOrderId: razorpay_order_id
+        },
+        data: {
+          status: 'COMPLETED',
+          method,
+          razorpayPaymentId: razorpay_payment_id,
+          paidAt: new Date()
+        }
+      });
+      if (updated.count === 0) {
+        return false;
+      }
+
+      if (!booking.invoice) {
+        await transaction.invoice.create({
+          data: {
+            bookingId: booking.id,
+            invoiceNumber: createInvoiceNumber(),
+            ...getBalanceInvoiceData(booking.balancePayment!, amounts)
+          }
+        });
+      }
+      return true;
+    });
+
+    if (!result) {
+      return res.status(409).json({ message: 'The outstanding balance has already been paid.' });
+    }
+
+    return res.status(200).json({ message: 'Remaining balance paid and invoice issued.' });
+  } catch (error: unknown) {
+    console.error('Verify Balance Razorpay Payment Error:', error);
+    return res.status(500).json({ message: 'Failed to verify balance payment.' });
+  }
+};
+
+export const markBalancePaymentReceived = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { method } = req.body as { method?: unknown };
+    const supportedMethods = ['Cash', 'UPI', 'Card', 'NetBanking', 'Wallet', 'Other'];
+    if (typeof method !== 'string' || !supportedMethods.includes(method)) {
+      return res.status(400).json({ message: 'Select a valid payment method.' });
+    }
+
+    const booking = await prisma.booking.findUnique({
+      where: { id },
+      include: { car: true, invoice: true, balancePayment: true }
+    });
+    if (!booking) return res.status(404).json({ message: 'Booking not found.' });
+    if (booking.status !== 'COMPLETED' && booking.status !== 'CLOSED') {
+      return res.status(400).json({ message: 'The remaining balance can only be collected after the trip is completed.' });
+    }
+    if (!booking.balancePayment || booking.balancePayment.status !== 'PENDING') {
+      return res.status(409).json({ message: 'There is no outstanding balance for this booking.' });
+    }
+
+    const amounts = calculateBookingAmountsForBooking(booking);
+    const result = await prisma.$transaction(async (transaction) => {
+      const updated = await transaction.balancePayment.updateMany({
+        where: { id: booking.balancePayment!.id, status: 'PENDING' },
+        data: { status: 'COMPLETED', method, paidAt: new Date() }
+      });
+      if (updated.count === 0) return false;
+
+      if (!booking.invoice) {
+        await transaction.invoice.create({
+          data: {
+            bookingId: booking.id,
+            invoiceNumber: createInvoiceNumber(),
+            ...getBalanceInvoiceData(booking.balancePayment!, amounts)
+          }
+        });
+      }
+      return true;
+    });
+    if (!result) {
+      return res.status(409).json({ message: 'The outstanding balance has already been collected.' });
+    }
+
+    return res.status(200).json({ message: 'Remaining balance recorded and invoice issued.' });
+  } catch (error: unknown) {
+    console.error('Mark Balance Payment Received Error:', error);
+    return res.status(500).json({ message: 'Failed to record the remaining balance.' });
   }
 };
