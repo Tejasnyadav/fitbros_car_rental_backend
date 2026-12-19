@@ -26,6 +26,7 @@ import {
   createBooking,
   deleteBooking,
   getBookingById,
+  getBookingDocument,
   getUserActiveBooking,
   getUserBookingHistory,
   getAllBookingsForAdmin,
@@ -53,6 +54,7 @@ import {
 
 import { getDashboardStats } from './controllers/dashboardController';
 import { authenticateJWT, authenticateAdminJWT, authenticateAnyJWT, authenticateSessions, requireRole } from './middleware/auth';
+import { parseKycUploads } from './middleware/kycUpload';
 
 dotenv.config();
 
@@ -67,7 +69,7 @@ app.use(cors({
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
-app.use(express.json({ limit: '64mb' })); // Allow four 10 MB KYC files encoded as base64
+app.use(express.json({ limit: '12mb' }));
 app.use(cookieParser());
 
 // REST Router mapping
@@ -85,9 +87,10 @@ app.get('/api/auth/session', authenticateSessions, getSessionProfile);
 app.get('/api/cars', getCarsForUser);
 
 // 3. User Bookings
-app.post('/api/bookings', authenticateJWT, requireRole(['CUSTOMER']), createBooking);
+app.post('/api/bookings', authenticateJWT, requireRole(['CUSTOMER']), parseKycUploads, createBooking);
 app.get('/api/bookings/active', authenticateJWT, requireRole(['CUSTOMER']), getUserActiveBooking);
 app.get('/api/bookings/history', authenticateJWT, requireRole(['CUSTOMER']), getUserBookingHistory);
+app.get('/api/bookings/:id/documents/:field', authenticateAnyJWT, getBookingDocument);
 app.get('/api/bookings/:id', authenticateAnyJWT, getBookingById);
 app.post('/api/bookings/:id/payment', authenticateJWT, requireRole(['CUSTOMER']), processPayment);
 app.post('/api/bookings/:id/razorpay-order', authenticateJWT, requireRole(['CUSTOMER']), createRazorpayOrder);
@@ -138,6 +141,15 @@ app.get('/', (req, res) => {
 // Health check
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok', timestamp: new Date() });
+});
+
+app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (typeof error === 'object' && error !== null && 'type' in error && error.type === 'entity.too.large') {
+    return res.status(413).json({
+      message: 'The request is too large. Upload each KYC file separately as a PDF or JPEG (maximum 2 MB per file).'
+    });
+  }
+  return next(error);
 });
 
 // Boot Application

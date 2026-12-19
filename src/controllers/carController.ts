@@ -1,6 +1,13 @@
 import { Request, Response } from 'express';
 import prisma from '../config/prisma';
-import { getBlockingBookingStatusWhere, getReservationOverlapWhere } from '../utils/bookingAvailability';
+import {
+  expireStaleBookings,
+  getBlockingBookingStatusWhere,
+  getReservationOverlapWhere,
+  ReservationConflictError,
+  ReservationCarNotFoundError,
+  withCarReservationLock
+} from '../utils/bookingAvailability';
 
 // Add new car (Admin Only)
 export const createCar = async (req: Request, res: Response) => {
@@ -40,7 +47,8 @@ export const createCar = async (req: Request, res: Response) => {
 export const getAllCarsForAdmin = async (req: Request, res: Response) => {
   try {
     const now = new Date();
-    const [cars, activeBookingsToday] = await Promise.all([
+    await expireStaleBookings(prisma.booking, now);
+    const [cars, activeReservations] = await Promise.all([
       prisma.car.findMany({
         select: {
           id: true,
@@ -59,7 +67,8 @@ export const getAllCarsForAdmin = async (req: Request, res: Response) => {
       }),
       prisma.booking.findMany({
         where: {
-          ...getReservationOverlapWhere(now, new Date(now.getTime() + 1), now)
+          toDate: { gt: now },
+          ...getBlockingBookingStatusWhere()
         },
         select: {
           carId: true,
@@ -72,8 +81,8 @@ export const getAllCarsForAdmin = async (req: Request, res: Response) => {
       || second.createdAt.getTime() - first.createdAt.getTime()
     );
 
-    // Create a map of carId to status today
-    const bookingStatusMap = new Map(activeBookingsToday.map(b => [b.carId, b.status]));
+    // Keep the fleet view from labeling any currently reserved vehicle as available.
+    const bookingStatusMap = new Map(activeReservations.map(b => [b.carId, b.status]));
 
     const carsWithAvailability = cars.map(car => {
       const activeStatusToday = bookingStatusMap.get(car.id);
@@ -157,34 +166,46 @@ export const deleteCar = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    const existingCar = await prisma.car.findUnique({ where: { id } });
+    const existingCar = await prisma.car.findUnique({ where: { id }, select: { id: true } });
     if (!existingCar) {
       return res.status(404).json({ message: 'Vehicle not found.' });
     }
 
-    // Optionally check if vehicle has active bookings before deletion
-    const now = new Date();
-    const activeBooking = await prisma.booking.findFirst({
-      where: {
-        carId: id,
-        toDate: { gt: now },
-        ...getBlockingBookingStatusWhere(now)
+    const result = await withCarReservationLock(prisma, id, async (transaction) => {
+      const now = new Date();
+      await expireStaleBookings(transaction.booking, now, id);
+
+      const activeBooking = await transaction.booking.findFirst({
+        where: {
+          carId: id,
+          toDate: { gt: now },
+          ...getBlockingBookingStatusWhere()
+        },
+        select: { id: true }
+      });
+
+      if (activeBooking) {
+        return { error: 'Cannot delete vehicle. It is currently locked in an active booking.' };
       }
+
+      await transaction.booking.deleteMany({ where: { carId: id } });
+      await transaction.car.delete({ where: { id } });
+      return { deleted: true };
     });
 
-    if (activeBooking) {
-      return res.status(400).json({ message: 'Cannot delete vehicle. It is currently locked in an active booking.' });
+    if ('error' in result && result.error) {
+      return res.status(400).json({ message: result.error });
     }
 
-    // Prisma MongoDB does not automatically cascade delete relations that don't have onDelete: Cascade
-    // We must manually delete the bookings associated with this car.
-    // (Documents, Agreements, Payments, Invoices cascade from Booking automatically if configured in schema)
-    await prisma.booking.deleteMany({ where: { carId: id } });
-
-    await prisma.car.delete({ where: { id } });
     return res.status(200).json({ message: 'Vehicle and all its historical bookings deleted from fleet successfully.' });
   } catch (error: any) {
     console.error('Delete Car Error:', error);
+    if (error instanceof ReservationCarNotFoundError) {
+      return res.status(404).json({ message: 'Vehicle not found.' });
+    }
+    if (error instanceof ReservationConflictError) {
+      return res.status(409).json({ message: error.message });
+    }
     return res.status(500).json({ message: 'Failed to delete vehicle.' });
   }
 };
@@ -193,6 +214,7 @@ export const deleteCar = async (req: Request, res: Response) => {
 export const getCarsForUser = async (req: Request, res: Response) => {
   try {
     const { fromDate, toDate, type, transmission } = req.query;
+    await expireStaleBookings(prisma.booking);
 
     // Filters object for Prisma
     const filters: any = {
@@ -274,10 +296,9 @@ export const getCarsForUser = async (req: Request, res: Response) => {
       return res.status(200).json({ cars: carsWithAvailability });
     }
 
-    // If no dates provided, flag everything as available (requires date entry)
+    // Without a rental period, availability cannot be confirmed.
     const carsWithAvailability = cars.map(car => ({
       ...car,
-      isAvailable: true,
       availabilityMessage: 'Select dates to verify availability'
     }));
 

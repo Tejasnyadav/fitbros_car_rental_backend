@@ -20,6 +20,7 @@ enum CarStatus {
 enum BookingStatus {
   PENDING_ADMIN_APPROVAL
   REJECTED
+  EXPIRED
   APPROVED_PENDING_PAYMENT
   CONFIRMED
   ACTIVE
@@ -53,19 +54,20 @@ model User {
 }
 
 model Car {
-  id              String    @id @default(auto()) @map("_id") @db.ObjectId
-  name            String
-  type            String // Hatchback, Sedan, SUV, Luxury
-  transmission    String // Manual, Automatic
-  fuelType        String?   @default("Petrol")
-  seatingCapacity Int?      @default(5)
-  displayOrder    Int?      @default(0)
-  pricePerDay     Float
-  image           String
-  status          CarStatus @default(AVAILABLE)
-  bookings        Booking[]
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  id                     String    @id @default(auto()) @map("_id") @db.ObjectId
+  name                   String
+  type                   String // Hatchback, Sedan, SUV, Luxury
+  transmission           String // Manual, Automatic
+  fuelType               String?   @default("Petrol")
+  seatingCapacity        Int?      @default(5)
+  displayOrder           Int?      @default(0)
+  reservationLockVersion Int       @default(0)
+  pricePerDay            Float
+  image                  String
+  status                 CarStatus @default(AVAILABLE)
+  bookings               Booking[]
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
 
   @@map("cars")
 }
@@ -96,6 +98,9 @@ model Booking {
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
 
+  @@index([carId, status, fromDate, toDate])
+  @@index([status, createdAt])
+  @@index([status, updatedAt])
   @@map("bookings")
 }
 
@@ -120,13 +125,25 @@ model BookingExtension {
 }
 
 model Document {
-  id        String  @id @default(auto()) @map("_id") @db.ObjectId
-  bookingId String  @unique @db.ObjectId
-  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  license   String // File URL / Path
-  aadhaar   String // File URL / Path
-  pan       String // File URL / Path
-  selfie    String // File URL / Path
+  id                 String  @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId          String  @unique @db.ObjectId
+  booking            Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  license            String?
+  aadhaar            String?
+  pan                String?
+  selfie             String?
+  licenseData        Bytes?
+  aadhaarData        Bytes?
+  panData            Bytes?
+  selfieData         Bytes?
+  licensePath        String?
+  aadhaarPath        String?
+  panPath            String?
+  selfiePath         String?
+  licenseContentType String?
+  aadhaarContentType String?
+  panContentType     String?
+  selfieContentType  String?
 
   @@map("documents")
 }
@@ -160,7 +177,7 @@ model BalancePayment {
   amount            Float
   subtotal          Float?
   discountAmount    Float?
-  taxAmount          Float?
+  taxAmount         Float?
   totalAmount       Float?
   dailyRate         Float?
   rentalDays        Int?

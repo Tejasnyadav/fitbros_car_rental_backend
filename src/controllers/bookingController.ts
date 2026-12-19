@@ -1,12 +1,42 @@
 import { Request, Response } from 'express';
 import prisma from '../config/prisma';
+import { Prisma } from '@prisma/client';
 import { AuthenticatedRequest } from '../middleware/auth';
 import Razorpay from 'razorpay';
 import crypto from 'crypto';
-import { getReservationOverlapWhere, isPaymentHoldExpired } from '../utils/bookingAvailability';
+import {
+  expireStaleBookings,
+  getReservationOverlapWhere,
+  isPaymentHoldExpired,
+  ReservationConflictError,
+  ReservationCarNotFoundError,
+  withCarReservationLock
+} from '../utils/bookingAvailability';
+import { isDatabaseCapacityError, KycFileValidationError, parseKycFile } from '../utils/kycDocuments';
+import {
+  getKycStorageService,
+  KycStorageError,
+  StoredKycDocuments
+} from '../utils/kycStorage';
 
 const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
-const MAX_KYC_DOCUMENT_PAYLOAD_BYTES = 12 * 1024 * 1024;
+const KYC_DOCUMENT_FIELDS = {
+  license: { legacy: 'license', data: 'licenseData', path: 'licensePath', contentType: 'licenseContentType' },
+  aadhaar: { legacy: 'aadhaar', data: 'aadhaarData', path: 'aadhaarPath', contentType: 'aadhaarContentType' },
+  pan: { legacy: 'pan', data: 'panData', path: 'panPath', contentType: 'panContentType' },
+  selfie: { legacy: 'selfie', data: 'selfieData', path: 'selfiePath', contentType: 'selfieContentType' }
+} as const;
+type KycContentType = 'application/pdf' | 'image/jpeg' | 'image/png' | 'image/webp';
+const KYC_CONTENT_TYPES: KycContentType[] = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
+type KycDocumentFieldName = keyof typeof KYC_DOCUMENT_FIELDS;
+
+const cleanupStoredKycDocuments = async (documents: StoredKycDocuments): Promise<void> => {
+  try {
+    await getKycStorageService().removeFiles(Object.values(documents).map(file => file.path));
+  } catch (error) {
+    console.error('Failed to clean up uploaded KYC documents:', error);
+  }
+};
 
 type BookingDiscountType = 'NONE' | 'FIXED' | 'PERCENTAGE';
 
@@ -168,12 +198,13 @@ const hasOverlap = async (
   carId: string,
   fromDate: Date,
   toDate: Date,
-  excludeBookingId?: string
+  excludeBookingId?: string,
+  bookings: Pick<Prisma.TransactionClient['booking'], 'findFirst'> = prisma.booking
 ): Promise<boolean> => {
-  const overlap = await prisma.booking.findFirst({
+  const overlap = await bookings.findFirst({
     where: {
       carId,
-      ...getReservationOverlapWhere(fromDate, toDate, new Date(), excludeBookingId)
+      ...getReservationOverlapWhere(fromDate, toDate, excludeBookingId)
     }
   });
   return !!overlap;
@@ -181,6 +212,7 @@ const hasOverlap = async (
 
 // Create Booking Request (Customer)
 export const createBooking = async (req: AuthenticatedRequest, res: Response) => {
+  let uploadedKycDocuments: StoredKycDocuments | null = null;
   try {
     const userId = req.user?.id.toString();
     if (!userId) return res.status(401).json({ message: 'User unauthorized.' });
@@ -193,10 +225,10 @@ export const createBooking = async (req: AuthenticatedRequest, res: Response) =>
       purpose,
       members,
       pickupLocation,
-      license, // Base64 or URL
-      aadhaar, // Base64 or URL
-      pan,     // Base64 or URL
-      selfie,  // Base64 or URL
+      license,
+      aadhaar,
+      pan,
+      selfie,
       signature, // Base64 signature
       pdfUrl   // PDF URL (default is /lease_agreement.pdf)
     } = req.body;
@@ -205,19 +237,19 @@ export const createBooking = async (req: AuthenticatedRequest, res: Response) =>
       return res.status(400).json({ message: 'Missing trip or car details.' });
     }
 
-    if (!license || !aadhaar || !pan || !selfie || !signature) {
+    if (typeof signature !== 'string' || !signature.startsWith('data:image/png;base64,')) {
       return res.status(400).json({ message: 'All KYC uploads and the electronic signature are required.' });
     }
 
-    if (![license, aadhaar, pan, selfie].every(value => typeof value === 'string')) {
-      return res.status(400).json({ message: 'KYC documents must be uploaded as files or file URLs.' });
-    }
-
-    const kycPayloadBytes = Buffer.byteLength(JSON.stringify({ license, aadhaar, pan, selfie }), 'utf8');
-    if (kycPayloadBytes > MAX_KYC_DOCUMENT_PAYLOAD_BYTES) {
-      return res.status(413).json({
-        message: 'The combined KYC files are too large. Please use PDFs up to 2 MB or select images to compress them automatically.'
-      });
+    const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
+    const kycFiles = {
+      license: parseKycFile(files.license?.[0], license),
+      aadhaar: parseKycFile(files.aadhaar?.[0], aadhaar),
+      pan: parseKycFile(files.pan?.[0], pan),
+      selfie: parseKycFile(files.selfie?.[0], selfie)
+    };
+    if (Object.values(kycFiles).some(file => file === null)) {
+      return res.status(400).json({ message: 'All four KYC documents are required.' });
     }
 
     const start = new Date(fromDate);
@@ -246,57 +278,113 @@ export const createBooking = async (req: AuthenticatedRequest, res: Response) =>
       return res.status(400).json({ message: 'Number of members must be a positive whole number.' });
     }
 
-    const car = await prisma.car.findUnique({ where: { id: carId }, select: { id: true, status: true } });
-    if (!car) {
-      return res.status(404).json({ message: 'Selected vehicle was not found.' });
-    }
-    if (car.status !== 'AVAILABLE') {
-      return res.status(409).json({ message: 'This vehicle is currently unavailable. Please choose another car.' });
-    }
+    uploadedKycDocuments = await getKycStorageService().uploadFiles(userId, {
+      license: kycFiles.license!,
+      aadhaar: kycFiles.aadhaar!,
+      pan: kycFiles.pan!,
+      selfie: kycFiles.selfie!
+    });
 
-    const exists = await hasOverlap(carId, start, end);
-    if (exists) {
-      return res.status(409).json({ message: 'This car is no longer available for the selected pickup and return times. Please choose another time or car.' });
-    }
+    const result = await withCarReservationLock(prisma, carId, async (transaction) => {
+      const now = new Date();
+      await expireStaleBookings(transaction.booking, now, carId);
 
-    // Create the booking and details
-    const booking = await prisma.booking.create({
-      data: {
-        userId,
-        carId,
-        fromDate: start,
-        toDate: end,
-        destination,
-        purpose,
-        members: memberCount,
-        pickupLocation,
-        status: 'PENDING_ADMIN_APPROVAL',
-        documents: {
-          create: {
-            license,
-            aadhaar,
-            pan,
-            selfie
+      const car = await transaction.car.findUnique({
+        where: { id: carId },
+        select: { id: true, status: true }
+      });
+      if (!car) {
+        return { error: { status: 404, message: 'Selected vehicle was not found.' } };
+      }
+      if (car.status !== 'AVAILABLE') {
+        return { error: { status: 409, message: 'This vehicle is currently unavailable. Please choose another car.' } };
+      }
+      if (await hasOverlap(carId, start, end, undefined, transaction.booking)) {
+        return {
+          error: {
+            status: 409,
+            message: 'This car is no longer available for the selected pickup and return times. Please choose another time or car.'
+          }
+        };
+      }
+
+      const booking = await transaction.booking.create({
+        data: {
+          userId,
+          carId,
+          fromDate: start,
+          toDate: end,
+          destination,
+          purpose,
+          members: memberCount,
+          pickupLocation,
+          status: 'PENDING_ADMIN_APPROVAL',
+          documents: {
+            create: {
+              license: null,
+              aadhaar: null,
+              pan: null,
+              selfie: null,
+              licenseData: null,
+              aadhaarData: null,
+              panData: null,
+              selfieData: null,
+              licensePath: uploadedKycDocuments!.license.path,
+              aadhaarPath: uploadedKycDocuments!.aadhaar.path,
+              panPath: uploadedKycDocuments!.pan.path,
+              selfiePath: uploadedKycDocuments!.selfie.path,
+              licenseContentType: kycFiles.license!.contentType,
+              aadhaarContentType: kycFiles.aadhaar!.contentType,
+              panContentType: kycFiles.pan!.contentType,
+              selfieContentType: kycFiles.selfie!.contentType
+            }
+          },
+          agreement: {
+            create: {
+              signature,
+              pdfUrl: pdfUrl || '/lease_agreement.pdf'
+            }
           }
         },
-        agreement: {
-          create: {
-            signature,
-            pdfUrl: pdfUrl || '/lease_agreement.pdf'
-          }
-        }
-      },
-      include: {
-        car: true
-      }
+        include: { car: true }
+      });
+
+      return { booking };
     });
 
+    if ('error' in result && result.error) {
+      await cleanupStoredKycDocuments(uploadedKycDocuments);
+      uploadedKycDocuments = null;
+      return res.status(result.error.status).json({ message: result.error.message });
+    }
+
+    uploadedKycDocuments = null;
     return res.status(201).json({
       message: 'Booking request submitted successfully for admin review.',
-      booking
+      booking: result.booking
     });
   } catch (error: any) {
+    if (uploadedKycDocuments) {
+      await cleanupStoredKycDocuments(uploadedKycDocuments);
+    }
     console.error('Create Booking Error:', error);
+    if (error instanceof KycFileValidationError) {
+      return res.status(error.statusCode).json({ message: error.message });
+    }
+    if (error instanceof ReservationCarNotFoundError) {
+      return res.status(404).json({ message: error.message });
+    }
+    if (error instanceof ReservationConflictError) {
+      return res.status(409).json({ message: error.message });
+    }
+    if (error instanceof KycStorageError) {
+      return res.status(error.statusCode).json({ message: 'Secure document storage is temporarily unavailable.' });
+    }
+    if (isDatabaseCapacityError(error)) {
+      return res.status(507).json({
+        message: 'The database has reached its storage limit. No booking was saved. Please contact the system administrator.'
+      });
+    }
     return res.status(500).json({ message: 'Failed to create booking request.' });
   }
 };
@@ -305,6 +393,7 @@ export const createBooking = async (req: AuthenticatedRequest, res: Response) =>
 export const getBookingById = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
+    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
@@ -313,7 +402,7 @@ export const getBookingById = async (req: AuthenticatedRequest, res: Response) =
         user: {
           select: { id: true, name: true, email: true, phone: true }
         },
-        documents: true,
+        documents: { select: { id: true, bookingId: true, licenseContentType: true, aadhaarContentType: true, panContentType: true, selfieContentType: true } },
         agreement: true,
         payment: true,
         balancePayment: true,
@@ -331,10 +420,116 @@ export const getBookingById = async (req: AuthenticatedRequest, res: Response) =
       return res.status(403).json({ message: 'Access denied.' });
     }
 
-    return res.status(200).json({ booking });
+    const documents = booking.documents
+      ? {
+          id: booking.documents.id,
+          bookingId: booking.documents.bookingId,
+          license: `/api/bookings/${encodeURIComponent(id)}/documents/license`,
+          aadhaar: `/api/bookings/${encodeURIComponent(id)}/documents/aadhaar`,
+          pan: `/api/bookings/${encodeURIComponent(id)}/documents/pan`,
+          selfie: `/api/bookings/${encodeURIComponent(id)}/documents/selfie`,
+          licenseContentType: booking.documents.licenseContentType,
+          aadhaarContentType: booking.documents.aadhaarContentType,
+          panContentType: booking.documents.panContentType,
+          selfieContentType: booking.documents.selfieContentType
+        }
+      : null;
+
+    return res.status(200).json({ booking: { ...booking, documents } });
   } catch (error: any) {
     console.error('Fetch Booking Error:', error);
     return res.status(500).json({ message: 'Failed to retrieve booking information.' });
+  }
+};
+
+export const getBookingDocument = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id, field: rawField } = req.params;
+    if (!Object.prototype.hasOwnProperty.call(KYC_DOCUMENT_FIELDS, rawField)) {
+      return res.status(404).json({ message: 'KYC document not found.' });
+    }
+
+    const field = rawField as KycDocumentFieldName;
+    const booking = await prisma.booking.findUnique({
+      where: { id },
+      select: { userId: true }
+    });
+    if (!booking) {
+      return res.status(404).json({ message: 'Booking not found.' });
+    }
+    if (req.user?.role !== 'ADMIN' && booking.userId !== req.user?.id.toString()) {
+      return res.status(403).json({ message: 'Access denied.' });
+    }
+
+    const document = await prisma.document.findUnique({
+      where: { bookingId: id },
+      select: {
+        [KYC_DOCUMENT_FIELDS[field].legacy]: true,
+        [KYC_DOCUMENT_FIELDS[field].data]: true,
+        [KYC_DOCUMENT_FIELDS[field].path]: true,
+        [KYC_DOCUMENT_FIELDS[field].contentType]: true
+      }
+    });
+    if (!document) {
+      return res.status(404).json({ message: 'KYC document not found.' });
+    }
+
+    const path = document[KYC_DOCUMENT_FIELDS[field].path];
+    const dataValue = document[KYC_DOCUMENT_FIELDS[field].data];
+    const legacyValue = document[KYC_DOCUMENT_FIELDS[field].legacy];
+    const storedContentType = document[KYC_DOCUMENT_FIELDS[field].contentType] || 'application/octet-stream';
+
+    if (!KYC_CONTENT_TYPES.includes(storedContentType as KycContentType)) {
+      return res.status(415).json({ message: 'The stored KYC document has an unsupported file type.' });
+    }
+
+    if (path) {
+      const signedUrl = await getKycStorageService().createSignedUrl(
+        path,
+        storedContentType as KycContentType,
+        field,
+        req.query.download === '1'
+      );
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.redirect(302, signedUrl);
+    }
+
+    let data: Buffer;
+    let contentType: string;
+
+    if (dataValue) {
+      data = Buffer.from(dataValue);
+      contentType = storedContentType;
+    } else if (legacyValue) {
+      const legacyFile = parseKycFile(undefined, legacyValue);
+      if (!legacyFile) {
+        return res.status(410).json({ message: 'This legacy document is unavailable. Please contact support.' });
+      }
+      data = legacyFile.data;
+      contentType = legacyFile.contentType;
+    } else {
+      return res.status(404).json({ message: 'KYC document not found.' });
+    }
+
+    if (!['application/pdf', 'image/jpeg', 'image/png', 'image/webp'].includes(contentType)) {
+      return res.status(415).json({ message: 'The stored KYC document has an unsupported file type.' });
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(200).send(data);
+  } catch (error: unknown) {
+    if (error instanceof KycFileValidationError) {
+      return res.status(410).json({ message: 'This legacy document is unavailable. Please contact support.' });
+    }
+    if (error instanceof KycStorageError) {
+      console.error('Create KYC document link error:', error.providerError ?? error);
+      return res.status(error.statusCode).json({ message: 'Secure document storage is temporarily unavailable.' });
+    }
+    console.error('Fetch KYC Document Error:', error);
+    return res.status(500).json({ message: 'Failed to retrieve KYC document.' });
   }
 };
 
@@ -342,11 +537,12 @@ export const getBookingById = async (req: AuthenticatedRequest, res: Response) =
 export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
+    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findFirst({
       where: {
         userId,
-        status: { notIn: ['REJECTED', 'CLOSED'] }
+        status: { notIn: ['REJECTED', 'EXPIRED', 'CLOSED'] }
       },
       include: {
         car: true,
@@ -369,11 +565,12 @@ export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Respo
 export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
+    await expireStaleBookings(prisma.booking);
 
     const bookings = await prisma.booking.findMany({
       where: {
         userId,
-        status: { in: ['REJECTED', 'CLOSED'] }
+        status: { in: ['REJECTED', 'EXPIRED', 'CLOSED'] }
       },
       include: {
         car: true,
@@ -395,6 +592,7 @@ export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Resp
 // Admin List Bookings (with Date and Status Filters)
 export const getAllBookingsForAdmin = async (req: Request, res: Response) => {
   try {
+    await expireStaleBookings(prisma.booking);
     const { dateFilter, status, startDate, endDate } = req.query;
 
     const filters: any = {};
@@ -592,26 +790,48 @@ export const exportMonthlyInvoices = async (req: Request, res: Response) => {
 export const approveBooking = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const initial = await prisma.booking.findUnique({ where: { id }, select: { carId: true } });
+    if (!initial) return res.status(404).json({ message: 'Booking not found.' });
 
-    const booking = await prisma.booking.findUnique({ where: { id } });
-    if (!booking) return res.status(404).json({ message: 'Booking not found.' });
+    const result = await withCarReservationLock(prisma, initial.carId, async (transaction) => {
+      await expireStaleBookings(transaction.booking, new Date(), initial.carId);
+      const booking = await transaction.booking.findUnique({ where: { id } });
+      if (!booking) return { error: { status: 404, message: 'Booking not found.' } };
+      if (booking.status !== 'PENDING_ADMIN_APPROVAL') {
+        return { error: { status: 400, message: 'Booking is not in pending approval state.' } };
+      }
+      if (await hasOverlap(booking.carId, booking.fromDate, booking.toDate, booking.id, transaction.booking)) {
+        return {
+          error: {
+            status: 409,
+            message: 'This booking conflicts with another active reservation and cannot be approved.'
+          }
+        };
+      }
 
-    if (booking.status !== 'PENDING_ADMIN_APPROVAL') {
-      return res.status(400).json({ message: 'Booking is not in pending approval state.' });
-    }
-
-    if (await hasOverlap(booking.carId, booking.fromDate, booking.toDate, booking.id)) {
-      return res.status(409).json({ message: 'This booking conflicts with another active reservation and cannot be approved.' });
-    }
-
-    const updated = await prisma.booking.update({
-      where: { id },
-      data: { status: 'APPROVED_PENDING_PAYMENT' }
+      const updated = await transaction.booking.update({
+        where: { id },
+        data: { status: 'APPROVED_PENDING_PAYMENT' }
+      });
+      return { booking: updated };
     });
 
-    return res.status(200).json({ message: 'Booking documents approved successfully. Unlocked payment gateway.', booking: updated });
+    if ('error' in result && result.error) {
+      return res.status(result.error.status).json({ message: result.error.message });
+    }
+
+    return res.status(200).json({
+      message: 'Booking documents approved successfully. The vehicle is now reserved for the payment window.',
+      booking: result.booking
+    });
   } catch (error: any) {
     console.error('Approve Booking Error:', error);
+    if (error instanceof ReservationCarNotFoundError) {
+      return res.status(404).json({ message: 'The booking vehicle was not found.' });
+    }
+    if (error instanceof ReservationConflictError) {
+      return res.status(409).json({ message: error.message });
+    }
     return res.status(500).json({ message: 'Failed to approve booking.' });
   }
 };
@@ -777,6 +997,7 @@ export const processPayment = async (req: AuthenticatedRequest, res: Response) =
   try {
     const { id } = req.params;
     const { method } = req.body;
+    await expireStaleBookings(prisma.booking);
 
     if (!method) {
       return res.status(400).json({ message: 'Payment method is required.' });
@@ -830,6 +1051,7 @@ export const processPayment = async (req: AuthenticatedRequest, res: Response) =
 export const confirmCashPayment = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
@@ -891,6 +1113,7 @@ export const markPaymentReceived = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { method } = req.body;
+    await expireStaleBookings(prisma.booking);
     const supportedMethods = ['Cash', 'UPI', 'Card', 'NetBanking', 'Wallet', 'Other'];
 
     if (typeof method !== 'string' || !supportedMethods.includes(method)) {
@@ -994,7 +1217,13 @@ export const extendTrip = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Additional days must be a whole number between 1 and 365.' });
     }
 
-    const result = await prisma.$transaction(async (transaction) => {
+    const initial = await prisma.booking.findUnique({ where: { id }, select: { carId: true } });
+    if (!initial) {
+      return res.status(404).json({ message: 'Booking not found.' });
+    }
+
+    const result = await withCarReservationLock(prisma, initial.carId, async (transaction) => {
+      await expireStaleBookings(transaction.booking, new Date(), initial.carId);
       const booking = await transaction.booking.findUnique({
         where: { id },
         include: { car: true }
@@ -1012,7 +1241,7 @@ export const extendTrip = async (req: Request, res: Response) => {
       const conflict = await transaction.booking.findFirst({
         where: {
           carId: booking.carId,
-          ...getReservationOverlapWhere(booking.toDate, extendedToDate, new Date(), booking.id)
+          ...getReservationOverlapWhere(booking.toDate, extendedToDate, booking.id)
         },
         select: { id: true }
       });
@@ -1066,6 +1295,12 @@ export const extendTrip = async (req: Request, res: Response) => {
     });
   } catch (error: unknown) {
     console.error('Extend Trip Error:', error);
+    if (error instanceof ReservationCarNotFoundError) {
+      return res.status(404).json({ message: 'The booking vehicle was not found.' });
+    }
+    if (error instanceof ReservationConflictError) {
+      return res.status(409).json({ message: error.message });
+    }
     return res.status(500).json({ message: 'Failed to extend trip.' });
   }
 };
@@ -1161,6 +1396,7 @@ export const closeBooking = async (req: Request, res: Response) => {
 export const getUserNotifications = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
+    await expireStaleBookings(prisma.booking);
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
 
     // Fetch all bookings for user
@@ -1195,6 +1431,14 @@ export const getUserNotifications = async (req: AuthenticatedRequest, res: Respo
           type: 'rejected',
           title: 'Booking KYC Rejected',
           message: `Unfortunately, your booking request for the ${b.car.name} was rejected. Please verify documents.`,
+          date: b.updatedAt
+        });
+      } else if (b.status === 'EXPIRED') {
+        notifications.push({
+          id: `${b.id}-expired`,
+          type: 'expired',
+          title: 'Booking Hold Expired',
+          message: `The reservation hold for the ${b.car.name} expired. Please check availability and submit a new request.`,
           date: b.updatedAt
         });
       } else if (b.status === 'CONFIRMED') {
@@ -1242,6 +1486,7 @@ export const getUserNotifications = async (req: AuthenticatedRequest, res: Respo
 // Admin Notifications API
 export const getAdminNotifications = async (req: Request, res: Response) => {
   try {
+    await expireStaleBookings(prisma.booking);
     const bookings = await prisma.booking.findMany({
       include: {
         user: { select: { name: true } },
@@ -1292,6 +1537,7 @@ export const createRazorpayOrder = async (req: AuthenticatedRequest, res: Respon
     const userId = req.user?.id.toString();
 
     if (!userId) return res.status(401).json({ message: 'User unauthorized.' });
+    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
@@ -1370,6 +1616,7 @@ export const verifyRazorpayPayment = async (req: AuthenticatedRequest, res: Resp
     if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
       return res.status(400).json({ message: 'Missing Razorpay payment parameters.' });
     }
+    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
