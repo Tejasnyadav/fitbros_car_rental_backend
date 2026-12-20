@@ -31,6 +31,7 @@ import {
   getUserBookingHistory,
   getAllBookingsForAdmin,
   approveBooking,
+  reopenExpiredBooking,
   rejectBooking,
   processPayment,
   confirmCashPayment,
@@ -115,6 +116,7 @@ app.put('/api/admin/bookings/:id/advance', authenticateAdminJWT, setBookingAdvan
 app.post('/api/admin/bookings/:id/balance/mark-paid', authenticateAdminJWT, markBalancePaymentReceived);
 app.delete('/api/admin/bookings/:id', authenticateAdminJWT, deleteBooking);
 app.post('/api/admin/bookings/:id/approve', authenticateAdminJWT, approveBooking);
+app.post('/api/admin/bookings/:id/reopen', authenticateAdminJWT, reopenExpiredBooking);
 app.post('/api/admin/bookings/:id/reject', authenticateAdminJWT, rejectBooking);
 app.post('/api/admin/bookings/:id/confirm-cash', authenticateAdminJWT, confirmCashPayment);
 app.post('/api/admin/bookings/:id/mark-paid', authenticateAdminJWT, markPaymentReceived);

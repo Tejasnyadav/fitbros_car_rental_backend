@@ -1,7 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../config/prisma';
 import {
-  expireStaleBookings,
   getBlockingBookingStatusWhere,
   getReservationOverlapWhere,
   ReservationConflictError,
@@ -47,7 +46,6 @@ export const createCar = async (req: Request, res: Response) => {
 export const getAllCarsForAdmin = async (req: Request, res: Response) => {
   try {
     const now = new Date();
-    await expireStaleBookings(prisma.booking, now);
     const [cars, activeReservations] = await Promise.all([
       prisma.car.findMany({
         select: {
@@ -173,7 +171,6 @@ export const deleteCar = async (req: Request, res: Response) => {
 
     const result = await withCarReservationLock(prisma, id, async (transaction) => {
       const now = new Date();
-      await expireStaleBookings(transaction.booking, now, id);
 
       const activeBooking = await transaction.booking.findFirst({
         where: {
@@ -214,7 +211,6 @@ export const deleteCar = async (req: Request, res: Response) => {
 export const getCarsForUser = async (req: Request, res: Response) => {
   try {
     const { fromDate, toDate, type, transmission } = req.query;
-    await expireStaleBookings(prisma.booking);
 
     // Filters object for Prisma
     const filters: any = {

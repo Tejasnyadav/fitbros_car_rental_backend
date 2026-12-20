@@ -2,7 +2,7 @@
 
 ## Booking and KYC data
 
-Booking availability is checked against overlapping reservations in MongoDB. Creating, approving, extending, or deleting a vehicle reservation uses a transaction that first writes the vehicle record, serializing concurrent changes for that vehicle. The MongoDB deployment must support transactions (Atlas replica-set clusters do). Expired KYC-review and payment holds are marked `EXPIRED` before availability is calculated.
+Booking availability is checked against overlapping reservations in MongoDB. Creating, approving, extending, reopening, or deleting a vehicle reservation uses a transaction that first writes the vehicle record, serializing concurrent changes for that vehicle. The MongoDB deployment must support transactions (Atlas replica-set clusters do). Bookings no longer expire automatically while waiting for admin review or customer payment. Admins can reopen an expired future booking from the bookings page; the backend checks trip dates, car availability, and conflicting reservations before restoring it to the appropriate review or payment stage.
 
 KYC uploads use multipart requests and are stored in the private Supabase Storage bucket configured for the backend. Each file is limited to 2 MB; images are compressed by the frontend before upload. MongoDB stores the private object paths and content types, not the uploaded file contents. The backend checks booking ownership or admin role before redirecting to a five-minute signed URL for preview or download.
 

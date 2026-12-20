@@ -5,9 +5,8 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import Razorpay from 'razorpay';
 import crypto from 'crypto';
 import {
-  expireStaleBookings,
+  getRestoredBookingStatus,
   getReservationOverlapWhere,
-  isPaymentHoldExpired,
   ReservationConflictError,
   ReservationCarNotFoundError,
   withCarReservationLock
@@ -286,9 +285,6 @@ export const createBooking = async (req: AuthenticatedRequest, res: Response) =>
     });
 
     const result = await withCarReservationLock(prisma, carId, async (transaction) => {
-      const now = new Date();
-      await expireStaleBookings(transaction.booking, now, carId);
-
       const car = await transaction.car.findUnique({
         where: { id: carId },
         select: { id: true, status: true }
@@ -393,7 +389,6 @@ export const createBooking = async (req: AuthenticatedRequest, res: Response) =>
 export const getBookingById = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
@@ -537,7 +532,6 @@ export const getBookingDocument = async (req: AuthenticatedRequest, res: Respons
 export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
-    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findFirst({
       where: {
@@ -565,7 +559,6 @@ export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Respo
 export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
-    await expireStaleBookings(prisma.booking);
 
     const bookings = await prisma.booking.findMany({
       where: {
@@ -592,7 +585,6 @@ export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Resp
 // Admin List Bookings (with Date and Status Filters)
 export const getAllBookingsForAdmin = async (req: Request, res: Response) => {
   try {
-    await expireStaleBookings(prisma.booking);
     const { dateFilter, status, startDate, endDate } = req.query;
 
     const filters: any = {};
@@ -794,7 +786,6 @@ export const approveBooking = async (req: Request, res: Response) => {
     if (!initial) return res.status(404).json({ message: 'Booking not found.' });
 
     const result = await withCarReservationLock(prisma, initial.carId, async (transaction) => {
-      await expireStaleBookings(transaction.booking, new Date(), initial.carId);
       const booking = await transaction.booking.findUnique({ where: { id } });
       if (!booking) return { error: { status: 404, message: 'Booking not found.' } };
       if (booking.status !== 'PENDING_ADMIN_APPROVAL') {
@@ -821,7 +812,7 @@ export const approveBooking = async (req: Request, res: Response) => {
     }
 
     return res.status(200).json({
-      message: 'Booking documents approved successfully. The vehicle is now reserved for the payment window.',
+      message: 'Booking documents approved successfully. The vehicle remains reserved until payment is confirmed.',
       booking: result.booking
     });
   } catch (error: any) {
@@ -833,6 +824,77 @@ export const approveBooking = async (req: Request, res: Response) => {
       return res.status(409).json({ message: error.message });
     }
     return res.status(500).json({ message: 'Failed to approve booking.' });
+  }
+};
+
+export const reopenExpiredBooking = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const initial = await prisma.booking.findUnique({
+      where: { id },
+      select: { carId: true }
+    });
+    if (!initial) {
+      return res.status(404).json({ message: 'Booking not found.' });
+    }
+
+    const result = await withCarReservationLock(prisma, initial.carId, async (transaction) => {
+      const booking = await transaction.booking.findUnique({
+        where: { id },
+        include: { payment: true }
+      });
+      if (!booking) {
+        return { error: { status: 404, message: 'Booking not found.' } };
+      }
+      if (booking.status !== 'EXPIRED') {
+        return { error: { status: 400, message: 'Only expired bookings can be reopened.' } };
+      }
+      if (booking.fromDate <= new Date() || booking.toDate <= new Date()) {
+        return { error: { status: 400, message: 'Only trips that have not started can be reopened.' } };
+      }
+
+      const restoredStatus = getRestoredBookingStatus(booking.payment?.status ?? null);
+      if (!restoredStatus) {
+        return { error: { status: 409, message: 'This booking has a completed payment and requires manual review.' } };
+      }
+
+      const car = await transaction.car.findUnique({
+        where: { id: booking.carId },
+        select: { status: true }
+      });
+      if (!car || car.status !== 'AVAILABLE') {
+        return { error: { status: 409, message: 'The vehicle is not available to reopen this booking.' } };
+      }
+      if (await hasOverlap(booking.carId, booking.fromDate, booking.toDate, booking.id, transaction.booking)) {
+        return { error: { status: 409, message: 'This booking overlaps another active reservation and cannot be reopened.' } };
+      }
+
+      const updated = await transaction.booking.update({
+        where: { id },
+        data: { status: restoredStatus }
+      });
+      return { booking: updated, restoredStatus };
+    });
+
+    if ('error' in result && result.error) {
+      return res.status(result.error.status).json({ message: result.error.message });
+    }
+
+    return res.status(200).json({
+      message: result.restoredStatus === 'PENDING_ADMIN_APPROVAL'
+        ? 'Booking restored to pending admin review.'
+        : 'Booking restored to approved, pending payment.',
+      booking: result.booking
+    });
+  } catch (error: unknown) {
+    console.error('Reopen Expired Booking Error:', error);
+    if (error instanceof ReservationCarNotFoundError) {
+      return res.status(404).json({ message: 'The booking vehicle was not found.' });
+    }
+    if (error instanceof ReservationConflictError) {
+      return res.status(409).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'Failed to reopen expired booking.' });
   }
 };
 
@@ -997,7 +1059,6 @@ export const processPayment = async (req: AuthenticatedRequest, res: Response) =
   try {
     const { id } = req.params;
     const { method } = req.body;
-    await expireStaleBookings(prisma.booking);
 
     if (!method) {
       return res.status(400).json({ message: 'Payment method is required.' });
@@ -1015,10 +1076,6 @@ export const processPayment = async (req: AuthenticatedRequest, res: Response) =
 
     if (booking.payment) {
       return res.status(400).json({ message: 'A payment method has already been selected for this booking.' });
-    }
-
-    if (isPaymentHoldExpired(booking.updatedAt)) {
-      return res.status(409).json({ message: 'The payment window expired. Please contact support to arrange a new booking.' });
     }
 
     if (method !== 'Cash') {
@@ -1051,7 +1108,6 @@ export const processPayment = async (req: AuthenticatedRequest, res: Response) =
 export const confirmCashPayment = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
@@ -1113,7 +1169,6 @@ export const markPaymentReceived = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { method } = req.body;
-    await expireStaleBookings(prisma.booking);
     const supportedMethods = ['Cash', 'UPI', 'Card', 'NetBanking', 'Wallet', 'Other'];
 
     if (typeof method !== 'string' || !supportedMethods.includes(method)) {
@@ -1223,7 +1278,6 @@ export const extendTrip = async (req: Request, res: Response) => {
     }
 
     const result = await withCarReservationLock(prisma, initial.carId, async (transaction) => {
-      await expireStaleBookings(transaction.booking, new Date(), initial.carId);
       const booking = await transaction.booking.findUnique({
         where: { id },
         include: { car: true }
@@ -1396,7 +1450,6 @@ export const closeBooking = async (req: Request, res: Response) => {
 export const getUserNotifications = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
-    await expireStaleBookings(prisma.booking);
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
 
     // Fetch all bookings for user
@@ -1486,7 +1539,6 @@ export const getUserNotifications = async (req: AuthenticatedRequest, res: Respo
 // Admin Notifications API
 export const getAdminNotifications = async (req: Request, res: Response) => {
   try {
-    await expireStaleBookings(prisma.booking);
     const bookings = await prisma.booking.findMany({
       include: {
         user: { select: { name: true } },
@@ -1537,7 +1589,6 @@ export const createRazorpayOrder = async (req: AuthenticatedRequest, res: Respon
     const userId = req.user?.id.toString();
 
     if (!userId) return res.status(401).json({ message: 'User unauthorized.' });
-    await expireStaleBookings(prisma.booking);
 
     const booking = await prisma.booking.findUnique({
       where: { id },
@@ -1558,10 +1609,6 @@ export const createRazorpayOrder = async (req: AuthenticatedRequest, res: Respon
 
     if (booking.payment) {
       return res.status(400).json({ message: 'A payment method has already been selected for this booking.' });
-    }
-
-    if (isPaymentHoldExpired(booking.updatedAt)) {
-      return res.status(409).json({ message: 'The payment window expired. Please contact support to arrange a new booking.' });
     }
 
     const razorpayConfigError = getRazorpayConfigError();
@@ -1616,8 +1663,6 @@ export const verifyRazorpayPayment = async (req: AuthenticatedRequest, res: Resp
     if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
       return res.status(400).json({ message: 'Missing Razorpay payment parameters.' });
     }
-    await expireStaleBookings(prisma.booking);
-
     const booking = await prisma.booking.findUnique({
       where: { id },
       include: { car: true, payment: true }

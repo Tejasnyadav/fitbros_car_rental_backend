@@ -1,7 +1,5 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 
-export const PAYMENT_HOLD_MS = 30 * 60 * 1000;
-
 export const getBlockingBookingStatusWhere = (): Prisma.BookingWhereInput => ({
   status: {
     in: [
@@ -25,24 +23,13 @@ export const getReservationOverlapWhere = (
   ...getBlockingBookingStatusWhere()
 });
 
-export const isPaymentHoldExpired = (updatedAt: Date, now: Date = new Date()): boolean =>
-  now.getTime() - updatedAt.getTime() >= PAYMENT_HOLD_MS;
-
-type BookingDelegate = PrismaClient['booking'] | Prisma.TransactionClient['booking'];
-
-export const expireStaleBookings = async (
-  bookings: BookingDelegate,
-  now: Date = new Date(),
-  carId?: string
-): Promise<void> => {
-  await bookings.updateMany({
-    where: {
-      ...(carId ? { carId } : {}),
-      status: 'APPROVED_PENDING_PAYMENT',
-      updatedAt: { lte: new Date(now.getTime() - PAYMENT_HOLD_MS) }
-    },
-    data: { status: 'EXPIRED' }
-  });
+export const getRestoredBookingStatus = (
+  paymentStatus: 'PENDING' | 'COMPLETED' | 'FAILED' | null
+): 'PENDING_ADMIN_APPROVAL' | 'APPROVED_PENDING_PAYMENT' | null => {
+  if (paymentStatus === 'COMPLETED') {
+    return null;
+  }
+  return paymentStatus ? 'APPROVED_PENDING_PAYMENT' : 'PENDING_ADMIN_APPROVAL';
 };
 
 export class ReservationCarNotFoundError extends Error {

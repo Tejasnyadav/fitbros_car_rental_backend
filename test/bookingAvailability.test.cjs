@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  expireStaleBookings,
+  getRestoredBookingStatus,
   getReservationOverlapWhere,
   withCarReservationLock
 } = require('../dist/utils/bookingAvailability');
@@ -68,21 +68,9 @@ test('car reservation lock retries transient Mongo transaction conflicts', async
   assert.equal(attempts, 2);
 });
 
-test('only approved bookings with expired payment holds are marked expired', async () => {
-  const updates = [];
-  const bookings = {
-    updateMany: async (args) => {
-      updates.push(args);
-      return { count: 1 };
-    }
-  };
-  const now = new Date('2027-01-02T12:00:00Z');
-
-  await expireStaleBookings(bookings, now, 'car-1');
-
-  assert.equal(updates.length, 1);
-  assert.equal(updates[0].where.status, 'APPROVED_PENDING_PAYMENT');
-  assert.equal(updates[0].where.carId, 'car-1');
-  assert.equal(updates[0].where.updatedAt.lte.getTime(), now.getTime() - 30 * 60 * 1000);
-  assert.equal(updates[0].data.status, 'EXPIRED');
+test('expired bookings reopen to a safe status based on payment history', () => {
+  assert.equal(getRestoredBookingStatus(null), 'PENDING_ADMIN_APPROVAL');
+  assert.equal(getRestoredBookingStatus('PENDING'), 'APPROVED_PENDING_PAYMENT');
+  assert.equal(getRestoredBookingStatus('FAILED'), 'APPROVED_PENDING_PAYMENT');
+  assert.equal(getRestoredBookingStatus('COMPLETED'), null);
 });
