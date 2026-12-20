@@ -849,23 +849,27 @@ export const reopenExpiredBooking = async (req: Request, res: Response) => {
       if (booking.status !== 'EXPIRED') {
         return { error: { status: 400, message: 'Only expired bookings can be reopened.' } };
       }
-      if (booking.fromDate <= new Date() || booking.toDate <= new Date()) {
-        return { error: { status: 400, message: 'Only trips that have not started can be reopened.' } };
-      }
 
-      const restoredStatus = getRestoredBookingStatus(booking.payment?.status ?? null);
-      if (!restoredStatus) {
-        return { error: { status: 409, message: 'This booking has a completed payment and requires manual review.' } };
-      }
+      const now = new Date();
+      const restoredStatus = getRestoredBookingStatus(
+        booking.payment?.status ?? null,
+        booking.fromDate,
+        booking.toDate,
+        now
+      );
 
       const car = await transaction.car.findUnique({
         where: { id: booking.carId },
         select: { status: true }
       });
-      if (!car || car.status !== 'AVAILABLE') {
+      if (!car) {
+        return { error: { status: 404, message: 'The booking vehicle was not found.' } };
+      }
+      if (booking.fromDate > now && car.status !== 'AVAILABLE') {
         return { error: { status: 409, message: 'The vehicle is not available to reopen this booking.' } };
       }
-      if (await hasOverlap(booking.carId, booking.fromDate, booking.toDate, booking.id, transaction.booking)) {
+      if (restoredStatus !== 'COMPLETED'
+        && await hasOverlap(booking.carId, booking.fromDate, booking.toDate, booking.id, transaction.booking)) {
         return { error: { status: 409, message: 'This booking overlaps another active reservation and cannot be reopened.' } };
       }
 
@@ -881,9 +885,7 @@ export const reopenExpiredBooking = async (req: Request, res: Response) => {
     }
 
     return res.status(200).json({
-      message: result.restoredStatus === 'PENDING_ADMIN_APPROVAL'
-        ? 'Booking restored to pending admin review.'
-        : 'Booking restored to approved, pending payment.',
+      message: `Booking restored to ${result.restoredStatus.replace(/_/g, ' ')}.`,
       booking: result.booking
     });
   } catch (error: unknown) {

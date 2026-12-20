@@ -68,9 +68,31 @@ test('car reservation lock retries transient Mongo transaction conflicts', async
   assert.equal(attempts, 2);
 });
 
-test('expired bookings reopen to a safe status based on payment history', () => {
-  assert.equal(getRestoredBookingStatus(null), 'PENDING_ADMIN_APPROVAL');
-  assert.equal(getRestoredBookingStatus('PENDING'), 'APPROVED_PENDING_PAYMENT');
-  assert.equal(getRestoredBookingStatus('FAILED'), 'APPROVED_PENDING_PAYMENT');
-  assert.equal(getRestoredBookingStatus('COMPLETED'), null);
+test('expired bookings reopen to a status inferred from trip dates and payment history', () => {
+  const now = new Date('2026-12-20T12:00:00Z');
+
+  assert.equal(
+    getRestoredBookingStatus(null, new Date('2026-12-21T12:00:00Z'), new Date('2026-12-22T12:00:00Z'), now),
+    'PENDING_ADMIN_APPROVAL'
+  );
+  assert.equal(
+    getRestoredBookingStatus('PENDING', new Date('2026-12-21T12:00:00Z'), new Date('2026-12-22T12:00:00Z'), now),
+    'APPROVED_PENDING_PAYMENT'
+  );
+  assert.equal(
+    getRestoredBookingStatus('FAILED', new Date('2026-12-21T12:00:00Z'), new Date('2026-12-22T12:00:00Z'), now),
+    'APPROVED_PENDING_PAYMENT'
+  );
+  assert.equal(
+    getRestoredBookingStatus('COMPLETED', new Date('2026-12-21T12:00:00Z'), new Date('2026-12-22T12:00:00Z'), now),
+    'CONFIRMED'
+  );
+  assert.equal(
+    getRestoredBookingStatus('PENDING', new Date('2026-12-20T11:00:00Z'), new Date('2026-12-20T13:00:00Z'), now),
+    'ACTIVE'
+  );
+  assert.equal(
+    getRestoredBookingStatus(null, new Date('2026-12-19T10:00:00Z'), new Date('2026-12-20T11:00:00Z'), now),
+    'COMPLETED'
+  );
 });

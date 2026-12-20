@@ -24,10 +24,19 @@ export const getReservationOverlapWhere = (
 });
 
 export const getRestoredBookingStatus = (
-  paymentStatus: 'PENDING' | 'COMPLETED' | 'FAILED' | null
-): 'PENDING_ADMIN_APPROVAL' | 'APPROVED_PENDING_PAYMENT' | null => {
+  paymentStatus: 'PENDING' | 'COMPLETED' | 'FAILED' | null,
+  fromDate: Date,
+  toDate: Date,
+  now: Date = new Date()
+): 'PENDING_ADMIN_APPROVAL' | 'APPROVED_PENDING_PAYMENT' | 'CONFIRMED' | 'ACTIVE' | 'COMPLETED' => {
+  if (toDate <= now) {
+    return 'COMPLETED';
+  }
+  if (fromDate <= now) {
+    return 'ACTIVE';
+  }
   if (paymentStatus === 'COMPLETED') {
-    return null;
+    return 'CONFIRMED';
   }
   return paymentStatus ? 'APPROVED_PENDING_PAYMENT' : 'PENDING_ADMIN_APPROVAL';
 };
