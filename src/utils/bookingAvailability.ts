@@ -1,6 +1,5 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 
-export const ADMIN_REVIEW_HOLD_MS = 24 * 60 * 60 * 1000;
 export const PAYMENT_HOLD_MS = 30 * 60 * 1000;
 
 export const getBlockingBookingStatusWhere = (): Prisma.BookingWhereInput => ({
@@ -36,14 +35,6 @@ export const expireStaleBookings = async (
   now: Date = new Date(),
   carId?: string
 ): Promise<void> => {
-  await bookings.updateMany({
-    where: {
-      ...(carId ? { carId } : {}),
-      status: 'PENDING_ADMIN_APPROVAL',
-      createdAt: { lte: new Date(now.getTime() - ADMIN_REVIEW_HOLD_MS) }
-    },
-    data: { status: 'EXPIRED' }
-  });
   await bookings.updateMany({
     where: {
       ...(carId ? { carId } : {}),

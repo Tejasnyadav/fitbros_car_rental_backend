@@ -68,7 +68,7 @@ test('car reservation lock retries transient Mongo transaction conflicts', async
   assert.equal(attempts, 2);
 });
 
-test('expired approval and payment holds are marked terminal before availability checks', async () => {
+test('only approved bookings with expired payment holds are marked expired', async () => {
   const updates = [];
   const bookings = {
     updateMany: async (args) => {
@@ -80,12 +80,9 @@ test('expired approval and payment holds are marked terminal before availability
 
   await expireStaleBookings(bookings, now, 'car-1');
 
-  assert.equal(updates.length, 2);
-  assert.equal(updates[0].where.status, 'PENDING_ADMIN_APPROVAL');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].where.status, 'APPROVED_PENDING_PAYMENT');
   assert.equal(updates[0].where.carId, 'car-1');
-  assert.equal(updates[0].where.createdAt.lte.getTime(), now.getTime() - 24 * 60 * 60 * 1000);
+  assert.equal(updates[0].where.updatedAt.lte.getTime(), now.getTime() - 30 * 60 * 1000);
   assert.equal(updates[0].data.status, 'EXPIRED');
-  assert.equal(updates[1].where.status, 'APPROVED_PENDING_PAYMENT');
-  assert.equal(updates[1].where.updatedAt.lte.getTime(), now.getTime() - 30 * 60 * 1000);
-  assert.equal(updates[1].data.status, 'EXPIRED');
 });
