@@ -64,6 +64,10 @@ model Car {
   reservationLockVersion Int       @default(0)
   pricePerDay            Float
   image                  String
+  leftImage              String?
+  rightImage             String?
+  rearImage               String?
+  interiorImage          String?
   status                 CarStatus @default(AVAILABLE)
   bookings               Booking[]
   createdAt              DateTime  @default(now())
