@@ -41,6 +41,20 @@ type BookingDiscountType = 'NONE' | 'FIXED' | 'PERCENTAGE';
 
 const roundCurrency = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 
+const parseLocalDate = (value: unknown): Date | null => {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null;
+  }
+
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
+    return null;
+  }
+
+  return date;
+};
+
 const calculateBookingAmounts = (
   pricePerDay: number,
   fromDate: Date,
@@ -587,40 +601,55 @@ export const getAllBookingsForAdmin = async (req: Request, res: Response) => {
   try {
     const { dateFilter, status, startDate, endDate } = req.query;
 
-    const filters: any = {};
+    const filters: Prisma.BookingWhereInput = {};
 
     // Apply Status Filter
-    if (status) {
-      filters.status = status;
+    if (typeof status === 'string') {
+      filters.status = status as Prisma.BookingWhereInput['status'];
     }
 
     // Apply Date Filter on pickup Date (fromDate)
     const now = new Date();
+    let rangeStart: Date | undefined;
+    let rangeEndExclusive: Date | undefined;
+
     if (dateFilter === 'Today') {
-      const todayStart = new Date(now.setHours(0, 0, 0, 0));
-      const todayEnd = new Date(now.setHours(23, 59, 59, 999));
-      filters.fromDate = { gte: todayStart, lte: todayEnd };
+      rangeStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      rangeEndExclusive = new Date(rangeStart);
+      rangeEndExclusive.setDate(rangeEndExclusive.getDate() + 1);
     } else if (dateFilter === 'This Week') {
-      const first = now.getDate() - now.getDay(); // First day is Sunday
-      const weekStart = new Date(new Date(now.setDate(first)).setHours(0, 0, 0, 0));
-      const weekEnd = new Date(new Date(now.setDate(first + 6)).setHours(23, 59, 59, 999));
-      filters.fromDate = { gte: weekStart, lte: weekEnd };
+      rangeStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay());
+      rangeEndExclusive = new Date(rangeStart);
+      rangeEndExclusive.setDate(rangeEndExclusive.getDate() + 7);
     } else if (dateFilter === 'This Month') {
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-      filters.fromDate = { gte: monthStart, lte: monthEnd };
-    } else if (dateFilter === 'Custom' && startDate && endDate) {
-      filters.fromDate = {
-        gte: new Date(startDate as string),
-        lte: new Date(endDate as string)
-      };
+      rangeStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      rangeEndExclusive = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    } else if (dateFilter === 'Custom') {
+      const parsedStart = parseLocalDate(startDate);
+      const parsedEnd = parseLocalDate(endDate);
+      if (!parsedStart || !parsedEnd || parsedStart > parsedEnd) {
+        return res.status(400).json({ message: 'Choose a valid custom start and end date.' });
+      }
+
+      rangeStart = parsedStart;
+      rangeEndExclusive = new Date(parsedEnd);
+      rangeEndExclusive.setDate(rangeEndExclusive.getDate() + 1);
+    } else if (dateFilter !== undefined && dateFilter !== 'All') {
+      return res.status(400).json({ message: 'The selected booking date filter is invalid.' });
+    }
+
+    if (rangeStart && rangeEndExclusive) {
+      filters.fromDate = { gte: rangeStart, lt: rangeEndExclusive };
     }
 
     const bookings = await prisma.booking.findMany({
       where: filters,
       include: {
-        user: { select: { name: true, email: true } },
-        car: { select: { name: true } }
+        user: { select: { name: true, email: true, phone: true } },
+        car: { select: { name: true, pricePerDay: true } },
+        payment: true,
+        balancePayment: true,
+        extensions: true
       },
       orderBy: { createdAt: 'desc' }
     });
