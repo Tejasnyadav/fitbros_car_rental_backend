@@ -12,9 +12,12 @@ Configure these values in `backend/.env`; never put the service-role key in fron
 SUPABASE_URL=https://your-project-id.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your-rotated-server-only-secret
 SUPABASE_KYC_BUCKET=kyc-documents
+SUPABASE_CAR_IMAGES_BUCKET=car-images
 ```
 
 Keep the bucket private. The service-role key bypasses normal row-level/storage policies, so restrict it to the backend and rotate it immediately if exposed.
+
+Car fleet photos use a separate public Supabase Storage bucket (default name `car-images`) because the website displays them without authentication. Create that bucket as public in Supabase Storage before enabling photo uploads. Do not make the KYC bucket public. Admins can upload JPEG, PNG, or WebP photos up to 8 MB; MongoDB stores the resulting public URL in the existing car `image` field. Existing hosted image URLs remain supported.
 
 ## Existing database rollout
 
