@@ -56,6 +56,7 @@ import {
 import { getDashboardStats } from './controllers/dashboardController';
 import { authenticateJWT, authenticateAdminJWT, authenticateAnyJWT, authenticateSessions, requireRole } from './middleware/auth';
 import { parseKycUploads } from './middleware/kycUpload';
+import { parseCarImageUpload } from './middleware/carImageUpload';
 
 dotenv.config();
 
@@ -104,9 +105,9 @@ app.get('/api/notifications/user', authenticateJWT, requireRole(['CUSTOMER']), g
 app.get('/api/notifications/admin', authenticateAdminJWT, getAdminNotifications);
 
 // 5. Admin Routing (All protected by isolated Admin JWT Auth)
-app.post('/api/admin/cars', authenticateAdminJWT, createCar);
+app.post('/api/admin/cars', authenticateAdminJWT, parseCarImageUpload, createCar);
 app.get('/api/admin/cars', authenticateAdminJWT, getAllCarsForAdmin);
-app.put('/api/admin/cars/:id', authenticateAdminJWT, updateCar);
+app.put('/api/admin/cars/:id', authenticateAdminJWT, parseCarImageUpload, updateCar);
 app.delete('/api/admin/cars/:id', authenticateAdminJWT, deleteCar);
 
 app.get('/api/admin/bookings', authenticateAdminJWT, getAllBookingsForAdmin);

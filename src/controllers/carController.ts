@@ -7,18 +7,52 @@ import {
   ReservationCarNotFoundError,
   withCarReservationLock
 } from '../utils/bookingAvailability';
+import {
+  CarImageStorageError,
+  CarImageStorageService,
+  CarImageValidationError,
+  getCarImageStorageService,
+  parseCarImage,
+  StoredCarImage
+} from '../utils/carImageStorage';
+
+const cleanupUnlinkedCarImage = async (
+  storage: CarImageStorageService | undefined,
+  image: StoredCarImage | undefined
+): Promise<void> => {
+  if (!storage || !image) {
+    return;
+  }
+
+  try {
+    await storage.removeFile(image.path);
+  } catch (error) {
+    console.error('Failed to clean up an unlinked car photo:', error);
+  }
+};
 
 // Add new car (Admin Only)
 export const createCar = async (req: Request, res: Response) => {
+  let imageStorage: CarImageStorageService | undefined;
+  let uploadedImage: StoredCarImage | undefined;
+
   try {
     const { name, type, transmission, pricePerDay, image, status, fuelType = 'Petrol', seatingCapacity = 5, displayOrder = 0 } = req.body;
+    const imageFile = parseCarImage(req.file);
 
-    if (!name || !type || !transmission || !pricePerDay || !image) {
+    if (!name || !type || !transmission || !pricePerDay || (!image && !imageFile)) {
       return res.status(400).json({ message: 'All car fields are required.' });
     }
 
     if (!['Petrol', 'Diesel'].includes(fuelType) || !Number.isInteger(Number(seatingCapacity)) || Number(seatingCapacity) < 1 || Number(seatingCapacity) > 100 || !Number.isInteger(Number(displayOrder)) || Number(displayOrder) < 0) {
       return res.status(400).json({ message: 'Fuel type, seating capacity, or display order is invalid.' });
+    }
+
+    let imageUrl = image;
+    if (imageFile) {
+      imageStorage = getCarImageStorageService();
+      uploadedImage = await imageStorage.upload(imageFile);
+      imageUrl = uploadedImage.url;
     }
 
     const newCar = await prisma.car.create({
@@ -30,13 +64,17 @@ export const createCar = async (req: Request, res: Response) => {
         seatingCapacity: Number(seatingCapacity),
         displayOrder: Number(displayOrder),
         pricePerDay: parseFloat(pricePerDay),
-        image,
+        image: imageUrl,
         status: status || 'AVAILABLE'
       }
     });
 
     return res.status(201).json({ message: 'Car added to fleet successfully.', car: newCar });
   } catch (error: any) {
+    await cleanupUnlinkedCarImage(imageStorage, uploadedImage);
+    if (error instanceof CarImageValidationError || error instanceof CarImageStorageError) {
+      return res.status(error.statusCode).json({ message: error.message });
+    }
     console.error('Create Car Error:', error);
     return res.status(500).json({ message: 'Failed to add vehicle to fleet.' });
   }
@@ -118,6 +156,9 @@ export const getAllCarsForAdmin = async (req: Request, res: Response) => {
 
 // Update Car (Admin Only)
 export const updateCar = async (req: Request, res: Response) => {
+  let imageStorage: CarImageStorageService | undefined;
+  let uploadedImage: StoredCarImage | undefined;
+
   try {
     const { id } = req.params;
     const { name, type, transmission, pricePerDay, image, status, fuelType, seatingCapacity, displayOrder } = req.body;
@@ -127,6 +168,7 @@ export const updateCar = async (req: Request, res: Response) => {
       return res.status(404).json({ message: 'Vehicle not found.' });
     }
 
+    const imageFile = parseCarImage(req.file);
     if (fuelType !== undefined && !['Petrol', 'Diesel'].includes(fuelType)) {
       return res.status(400).json({ message: 'Fuel type must be Petrol or Diesel.' });
     }
@@ -135,6 +177,13 @@ export const updateCar = async (req: Request, res: Response) => {
     }
     if (displayOrder !== undefined && (!Number.isInteger(Number(displayOrder)) || Number(displayOrder) < 0)) {
       return res.status(400).json({ message: 'Display order must be a non-negative whole number.' });
+    }
+
+    let imageUrl = image !== undefined ? image : existingCar.image;
+    if (imageFile) {
+      imageStorage = getCarImageStorageService();
+      uploadedImage = await imageStorage.upload(imageFile);
+      imageUrl = uploadedImage.url;
     }
 
     const updatedCar = await prisma.car.update({
@@ -147,13 +196,17 @@ export const updateCar = async (req: Request, res: Response) => {
         seatingCapacity: seatingCapacity !== undefined ? Number(seatingCapacity) : existingCar.seatingCapacity,
         displayOrder: displayOrder !== undefined ? Number(displayOrder) : existingCar.displayOrder,
         pricePerDay: pricePerDay !== undefined ? parseFloat(pricePerDay) : existingCar.pricePerDay,
-        image: image !== undefined ? image : existingCar.image,
+        image: imageUrl,
         status: status !== undefined ? status : existingCar.status
       }
     });
 
     return res.status(200).json({ message: 'Car details updated successfully.', car: updatedCar });
   } catch (error: any) {
+    await cleanupUnlinkedCarImage(imageStorage, uploadedImage);
+    if (error instanceof CarImageValidationError || error instanceof CarImageStorageError) {
+      return res.status(error.statusCode).json({ message: error.message });
+    }
     console.error('Update Car Error:', error);
     return res.status(500).json({ message: 'Failed to update vehicle details.' });
   }
