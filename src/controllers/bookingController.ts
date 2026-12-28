@@ -542,7 +542,7 @@ export const getBookingDocument = async (req: AuthenticatedRequest, res: Respons
   }
 };
 
-// Get User Active Booking (Status other than CLOSED or REJECTED)
+// Get User Active Booking (Bookings not yet completed, rejected, expired, or closed)
 export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
@@ -550,14 +550,15 @@ export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Respo
     const booking = await prisma.booking.findFirst({
       where: {
         userId,
-        status: { notIn: ['REJECTED', 'EXPIRED', 'CLOSED'] }
+        status: { notIn: ['REJECTED', 'EXPIRED', 'COMPLETED', 'CLOSED'] }
       },
       include: {
         car: true,
         user: { select: { id: true, name: true, email: true, phone: true } },
         payment: true,
         balancePayment: true,
-        invoice: true
+        invoice: true,
+        review: true
       },
       orderBy: { createdAt: 'desc' }
     });
@@ -569,7 +570,7 @@ export const getUserActiveBooking = async (req: AuthenticatedRequest, res: Respo
   }
 };
 
-// Get User Booking History (CLOSED and REJECTED bookings)
+// Get User Booking History
 export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.id.toString();
@@ -577,14 +578,15 @@ export const getUserBookingHistory = async (req: AuthenticatedRequest, res: Resp
     const bookings = await prisma.booking.findMany({
       where: {
         userId,
-        status: { in: ['REJECTED', 'EXPIRED', 'CLOSED'] }
+        status: { in: ['REJECTED', 'EXPIRED', 'COMPLETED', 'CLOSED'] }
       },
       include: {
         car: true,
         user: { select: { id: true, name: true, email: true, phone: true } },
         payment: true,
         balancePayment: true,
-        invoice: true
+        invoice: true,
+        review: true
       },
       orderBy: { fromDate: 'desc' }
     });

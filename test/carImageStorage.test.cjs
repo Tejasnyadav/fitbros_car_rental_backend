@@ -28,6 +28,7 @@ const createMockStorage = ({ publicBucket = true, failUploadAt } = {}) => {
     }
   };
   const client = {
+    supabaseUrl: 'https://storage.example',
     storage: {
       getBucket: async (bucketName) => {
         state.bucketName = bucketName;
@@ -62,21 +63,36 @@ test('car photo parser accepts JPEG, PNG, and WebP bytes and rejects MIME spoofi
   assert.equal(parseCarImage(undefined), null);
 });
 
-test('car photo upload parser maps files to their named vehicle views', () => {
+test('car photo upload parser accepts gallery batches and legacy named views', () => {
   const uploads = parseCarImageUploads({
     image: [{ fieldname: 'image', buffer: jpeg, mimetype: 'image/jpeg' }],
-    leftImage: [{ fieldname: 'leftImage', buffer: png, mimetype: 'image/png' }],
-    interiorImage: [{ fieldname: 'interiorImage', buffer: webp, mimetype: 'image/webp' }]
+    photos: Array.from({ length: 4 }, (_, index) => ({
+      fieldname: 'photos',
+      buffer: index % 2 ? png : webp,
+      mimetype: index % 2 ? 'image/png' : 'image/webp'
+    })),
+    leftImage: [{ fieldname: 'leftImage', buffer: png, mimetype: 'image/png' }]
   });
 
-  assert.deepEqual(Object.keys(uploads), ['image', 'leftImage', 'interiorImage']);
-  assert.equal(uploads.leftImage.contentType, 'image/png');
-  assert.equal(uploads.interiorImage.contentType, 'image/webp');
+  assert.equal(uploads.image.contentType, 'image/jpeg');
+  assert.equal(uploads.photos.length, 5);
+  assert.equal(uploads.photos[0].contentType, 'image/webp');
+  assert.equal(uploads.photos[4].contentType, 'image/png');
+  assert.throws(
+    () => parseCarImageUploads({
+      photos: Array.from({ length: 6 }, () => ({
+        fieldname: 'photos',
+        buffer: jpeg,
+        mimetype: 'image/jpeg'
+      }))
+    }),
+    CarImageValidationError
+  );
 });
 
 test('car photo uploads require a public bucket and return a persistent public URL', async () => {
   const { client, state } = createMockStorage();
-  const storage = new CarImageStorageService(client, 'car-images');
+  const storage = new CarImageStorageService(client, 'car-images', 'https://storage.example');
   const stored = await storage.upload({ data: jpeg, contentType: 'image/jpeg' });
 
   assert.equal(state.bucketName, 'car-images');
@@ -91,7 +107,7 @@ test('car photo uploads require a public bucket and return a persistent public U
 
   const privateBucket = createMockStorage({ publicBucket: false });
   await assert.rejects(
-    () => new CarImageStorageService(privateBucket.client, 'car-images').upload({
+    () => new CarImageStorageService(privateBucket.client, 'car-images', 'https://storage.example').upload({
       data: jpeg,
       contentType: 'image/jpeg'
     }),
@@ -101,26 +117,34 @@ test('car photo uploads require a public bucket and return a persistent public U
 
 test('failed car photo uploads return an explicit storage error and can remove stored paths', async () => {
   const failedUpload = createMockStorage({ failUploadAt: 1 });
-  const failingStorage = new CarImageStorageService(failedUpload.client, 'car-images');
+  const failingStorage = new CarImageStorageService(failedUpload.client, 'car-images', 'https://storage.example');
   await assert.rejects(
     () => failingStorage.upload({ data: jpeg, contentType: 'image/jpeg' }),
     CarImageStorageError
   );
 
   const { client, state } = createMockStorage();
-  const storage = new CarImageStorageService(client, 'car-images');
+  const storage = new CarImageStorageService(client, 'car-images', 'https://storage.example');
   await storage.removeFile('cars/example.jpg');
   assert.deepEqual(state.removed, [['cars/example.jpg']]);
+  assert.deepEqual(
+    storage.pathsForPublicUrls([
+      'https://storage.example/storage/v1/object/public/car-images/cars/example.jpg',
+      'https://attacker.example/storage/v1/object/public/car-images/cars/not-owned.jpg',
+      'https://storage.example/storage/v1/object/public/another-bucket/cars/not-owned.jpg'
+    ]),
+    ['cars/example.jpg']
+  );
 });
 
-test('failed multi-view uploads remove photos already uploaded in the request', async () => {
+test('failed gallery uploads remove photos already uploaded in the request', async () => {
   const { client, state } = createMockStorage({ failUploadAt: 2 });
-  const storage = new CarImageStorageService(client, 'car-images');
+  const storage = new CarImageStorageService(client, 'car-images', 'https://storage.example');
 
   await assert.rejects(
     () => storage.uploadFiles({
       image: { data: jpeg, contentType: 'image/jpeg' },
-      leftImage: { data: png, contentType: 'image/png' }
+      photos: [{ data: png, contentType: 'image/png' }]
     }),
     CarImageStorageError
   );

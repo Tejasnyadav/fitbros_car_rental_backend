@@ -17,9 +17,11 @@ SUPABASE_CAR_IMAGES_BUCKET=car-images
 
 Keep the bucket private. The service-role key bypasses normal row-level/storage policies, so restrict it to the backend and rotate it immediately if exposed.
 
-Car fleet photos use a separate public Supabase Storage bucket (default name `car-images`) because the website displays them without authentication. Create that bucket as public in Supabase Storage before enabling photo uploads. Do not make the KYC bucket public. Admins can upload JPEG, PNG, or WebP photos up to 8 MB. The cover URL remains in the existing car `image` field; optional Left, Right, Rear, and Interior photo URLs use new nullable car fields. Existing hosted cover image URLs remain supported.
+Car fleet photos use a separate public Supabase Storage bucket (default name `car-images`) because the website displays them without authentication. Create that bucket as public in Supabase Storage before enabling photo uploads. Do not make the KYC bucket public. Admins can upload JPEG, PNG, or WebP photos up to 8 MB each, with up to five gallery photos in one save to limit request memory; the total number of photos on a car is not fixed. The cover URL remains in the existing car `image` field, and additional photos are stored in `galleryImages`. Existing named-view photo URLs remain supported and can be removed from the gallery.
 
-When deploying the additional car-photo fields, confirm `DATABASE_URL` points to the intended environment, then run `npm run prisma:generate` and `npm run prisma:db:push` from `backend`. The fields are optional, so existing car documents need no data backfill.
+Customers can submit one review for each completed booking. Reviews remain private until an admin approves them from the Reviews page; only approved reviews are shown on the public car page. Review data is stored in the `car_reviews` collection.
+
+When deploying the car gallery and review schema, confirm `DATABASE_URL` points to the intended environment, then run `npm run prisma:generate` and `npm run prisma:db:push` from `backend`. Existing car photos and bookings are not overwritten; the new gallery field defaults to an empty list and reviews are created only when customers submit them.
 
 ## Existing database rollout
 
