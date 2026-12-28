@@ -1,10 +1,15 @@
 import { randomUUID } from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { Request } from 'express';
 import { MAX_CAR_IMAGE_SIZE_BYTES } from '../middleware/carImageUpload';
 
 export type CarImageContentType = 'image/jpeg' | 'image/png' | 'image/webp';
 export type CarImagePayload = { data: Buffer; contentType: CarImageContentType };
 export type StoredCarImage = { path: string; url: string };
+export const CAR_IMAGE_UPLOAD_FIELDS = ['image', 'leftImage', 'rightImage', 'rearImage', 'interiorImage'] as const;
+export type CarImageUploadField = typeof CAR_IMAGE_UPLOAD_FIELDS[number];
+export type CarImageUploads = Partial<Record<CarImageUploadField, CarImagePayload>>;
+export type StoredCarImages = Partial<Record<CarImageUploadField, StoredCarImage>>;
 
 const FILE_EXTENSION: Record<CarImageContentType, string> = {
   'image/jpeg': 'jpg',
@@ -44,6 +49,9 @@ const isValidImageContent = (data: Buffer, contentType: CarImageContentType): bo
     && data.subarray(8, 12).toString('ascii') === 'WEBP';
 };
 
+const isCarImageContentType = (value: string): value is CarImageContentType =>
+  Object.hasOwn(FILE_EXTENSION, value);
+
 export const parseCarImage = (
   file: Express.Multer.File | undefined,
   maxFileSizeBytes = MAX_CAR_IMAGE_SIZE_BYTES
@@ -52,7 +60,7 @@ export const parseCarImage = (
     return null;
   }
 
-  if (!Object.hasOwn(FILE_EXTENSION, file.mimetype)) {
+  if (!isCarImageContentType(file.mimetype)) {
     throw new CarImageValidationError('Vehicle photos must be JPEG, PNG, or WebP images.');
   }
   if (file.buffer.length === 0) {
@@ -61,14 +69,30 @@ export const parseCarImage = (
   if (file.buffer.length > maxFileSizeBytes) {
     throw new CarImageValidationError('Vehicle photos must be 8 MB or smaller.', 413);
   }
-  if (!isValidImageContent(file.buffer, file.mimetype as CarImageContentType)) {
+  if (!isValidImageContent(file.buffer, file.mimetype)) {
     throw new CarImageValidationError('The vehicle photo content does not match its image type.');
   }
 
   return {
     data: file.buffer,
-    contentType: file.mimetype as CarImageContentType
+    contentType: file.mimetype
   };
+};
+
+export const parseCarImageUploads = (files: Request['files']): CarImageUploads => {
+  const uploads: CarImageUploads = {};
+
+  for (const field of CAR_IMAGE_UPLOAD_FIELDS) {
+    const file = Array.isArray(files)
+      ? files.find((candidate) => candidate.fieldname === field)
+      : files?.[field]?.[0];
+    const parsed = parseCarImage(file);
+    if (parsed) {
+      uploads[field] = parsed;
+    }
+  }
+
+  return uploads;
 };
 
 export class CarImageStorageService {
@@ -95,52 +119,78 @@ export class CarImageStorageService {
   }
 
   async upload(file: CarImagePayload): Promise<StoredCarImage> {
+    const uploaded = await this.uploadFiles({ image: file });
+    const storedImage = uploaded.image;
+    if (!storedImage) {
+      throw new CarImageStorageError('The vehicle photo could not be uploaded to secure storage.', 502);
+    }
+    return storedImage;
+  }
+
+  async uploadFiles(files: CarImageUploads): Promise<StoredCarImages> {
     await this.verifyPublicBucket();
 
-    const path = `cars/${randomUUID()}.${FILE_EXTENSION[file.contentType]}`;
     const bucket = this.client.storage.from(this.bucket);
-    let uploaded = false;
+    const uploaded: StoredCarImages = {};
+    const uploadedPaths: string[] = [];
 
     try {
-      const { error } = await bucket.upload(path, file.data, {
-        cacheControl: '31536000',
-        contentType: file.contentType,
-        upsert: false
-      });
-      if (error) {
-        throw error;
-      }
-      uploaded = true;
+      for (const field of CAR_IMAGE_UPLOAD_FIELDS) {
+        const file = files[field];
+        if (!file) {
+          continue;
+        }
 
-      const { data } = bucket.getPublicUrl(path);
-      if (!data?.publicUrl) {
-        throw new Error('No public car image URL was returned.');
-      }
+        const path = `cars/${randomUUID()}.${FILE_EXTENSION[file.contentType]}`;
+        const { error } = await bucket.upload(path, file.data, {
+          cacheControl: '31536000',
+          contentType: file.contentType,
+          upsert: false
+        });
+        if (error) {
+          throw error;
+        }
+        uploadedPaths.push(path);
 
-      return { path, url: data.publicUrl };
+        const { data } = bucket.getPublicUrl(path);
+        if (!data?.publicUrl) {
+          throw new Error('No public car image URL was returned.');
+        }
+
+        uploaded[field] = { path, url: data.publicUrl };
+      }
+      return uploaded;
     } catch (providerError) {
-      if (uploaded) {
+      if (uploadedPaths.length > 0) {
         try {
-          const { error } = await bucket.remove([path]);
+          const { error } = await bucket.remove(uploadedPaths);
           if (error) {
-            console.error('Failed to remove an unlinked car image:', error);
+            console.error('Failed to remove partially uploaded car photos:', error);
           }
         } catch (cleanupError) {
-          console.error('Failed to remove an unlinked car image:', cleanupError);
+          console.error('Failed to remove partially uploaded car photos:', cleanupError);
         }
       }
-      throw new CarImageStorageError('The vehicle photo could not be uploaded to secure storage.', 502, providerError);
+      throw new CarImageStorageError('One or more vehicle photos could not be uploaded to public storage.', 502, providerError);
     }
   }
 
   async removeFile(path: string): Promise<void> {
+    return this.removeFiles([path]);
+  }
+
+  async removeFiles(paths: string[]): Promise<void> {
+    if (paths.length === 0) {
+      return;
+    }
+
     try {
-      const { error } = await this.client.storage.from(this.bucket).remove([path]);
+      const { error } = await this.client.storage.from(this.bucket).remove(paths);
       if (error) {
         throw error;
       }
     } catch (providerError) {
-      throw new CarImageStorageError('An unlinked vehicle photo could not be removed from storage.', 502, providerError);
+      throw new CarImageStorageError('Unlinked vehicle photos could not be removed from storage.', 502, providerError);
     }
   }
 }
