@@ -54,6 +54,12 @@ import {
 } from './controllers/bookingController';
 
 import { getDashboardStats } from './controllers/dashboardController';
+import {
+  getAdminCarReviews,
+  getPublicCarReviews,
+  moderateCarReview,
+  submitBookingReview
+} from './controllers/reviewController';
 import { authenticateJWT, authenticateAdminJWT, authenticateAnyJWT, authenticateSessions, requireRole } from './middleware/auth';
 import { parseKycUploads } from './middleware/kycUpload';
 import { parseCarImageUpload } from './middleware/carImageUpload';
@@ -87,9 +93,11 @@ app.get('/api/auth/session', authenticateSessions, getSessionProfile);
 
 // 2. Public / Catalog Search
 app.get('/api/cars', getCarsForUser);
+app.get('/api/cars/:id/reviews', getPublicCarReviews);
 
 // 3. User Bookings
 app.post('/api/bookings', authenticateJWT, requireRole(['CUSTOMER']), parseKycUploads, createBooking);
+app.post('/api/bookings/:id/review', authenticateJWT, requireRole(['CUSTOMER']), submitBookingReview);
 app.get('/api/bookings/active', authenticateJWT, requireRole(['CUSTOMER']), getUserActiveBooking);
 app.get('/api/bookings/history', authenticateJWT, requireRole(['CUSTOMER']), getUserBookingHistory);
 app.get('/api/bookings/:id/documents/:field', authenticateAnyJWT, getBookingDocument);
@@ -109,6 +117,9 @@ app.post('/api/admin/cars', authenticateAdminJWT, parseCarImageUpload, createCar
 app.get('/api/admin/cars', authenticateAdminJWT, getAllCarsForAdmin);
 app.put('/api/admin/cars/:id', authenticateAdminJWT, parseCarImageUpload, updateCar);
 app.delete('/api/admin/cars/:id', authenticateAdminJWT, deleteCar);
+
+app.get('/api/admin/reviews', authenticateAdminJWT, getAdminCarReviews);
+app.put('/api/admin/reviews/:id/moderation', authenticateAdminJWT, moderateCarReview);
 
 app.get('/api/admin/bookings', authenticateAdminJWT, getAllBookingsForAdmin);
 app.get('/api/admin/invoices/export', authenticateAdminJWT, exportMonthlyInvoices);

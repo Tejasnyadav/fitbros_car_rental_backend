@@ -39,6 +39,12 @@ enum ExtensionPaymentStatus {
   PAID
 }
 
+enum CarReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 model User {
   id        String    @id @default(auto()) @map("_id") @db.ObjectId
   name      String
@@ -47,6 +53,7 @@ model User {
   password  String // JWT Auth hashed password
   role      Role      @default(CUSTOMER)
   bookings  Booking[]
+  reviews   CarReview[]
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
 
@@ -64,12 +71,14 @@ model Car {
   reservationLockVersion Int       @default(0)
   pricePerDay            Float
   image                  String
+  galleryImages          String[]  @default([])
   leftImage              String?
   rightImage             String?
   rearImage               String?
   interiorImage          String?
   status                 CarStatus @default(AVAILABLE)
   bookings               Booking[]
+  reviews                CarReview[]
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 
@@ -98,6 +107,7 @@ model Booking {
   payment        Payment?
   balancePayment BalancePayment?
   invoice        Invoice?
+  review         CarReview?
   extensions     BookingExtension[]
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
@@ -106,6 +116,25 @@ model Booking {
   @@index([status, createdAt])
   @@index([status, updatedAt])
   @@map("bookings")
+}
+
+model CarReview {
+  id        String          @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId String          @unique @db.ObjectId
+  booking   Booking         @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  userId    String          @db.ObjectId
+  user      User            @relation(fields: [userId], references: [id])
+  carId     String          @db.ObjectId
+  car       Car             @relation(fields: [carId], references: [id])
+  rating    Int
+  comment   String
+  status    CarReviewStatus @default(PENDING)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  @@index([carId, status, createdAt])
+  @@index([status, createdAt])
+  @@map("car_reviews")
 }
 
 model BookingExtension {

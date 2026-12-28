@@ -1,15 +1,14 @@
 import { randomUUID } from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Request } from 'express';
-import { MAX_CAR_IMAGE_SIZE_BYTES } from '../middleware/carImageUpload';
+import { MAX_CAR_IMAGE_SIZE_BYTES, MAX_CAR_PHOTOS_PER_REQUEST } from '../middleware/carImageUpload';
 
 export type CarImageContentType = 'image/jpeg' | 'image/png' | 'image/webp';
 export type CarImagePayload = { data: Buffer; contentType: CarImageContentType };
 export type StoredCarImage = { path: string; url: string };
-export const CAR_IMAGE_UPLOAD_FIELDS = ['image', 'leftImage', 'rightImage', 'rearImage', 'interiorImage'] as const;
-export type CarImageUploadField = typeof CAR_IMAGE_UPLOAD_FIELDS[number];
-export type CarImageUploads = Partial<Record<CarImageUploadField, CarImagePayload>>;
-export type StoredCarImages = Partial<Record<CarImageUploadField, StoredCarImage>>;
+export type CarImageUploads = { image?: CarImagePayload; photos?: CarImagePayload[] };
+export type StoredCarImages = { image?: StoredCarImage; photos: StoredCarImage[] };
+const LEGACY_CAR_IMAGE_FIELDS = ['leftImage', 'rightImage', 'rearImage', 'interiorImage'] as const;
 
 const FILE_EXTENSION: Record<CarImageContentType, string> = {
   'image/jpeg': 'jpg',
@@ -80,25 +79,35 @@ export const parseCarImage = (
 };
 
 export const parseCarImageUploads = (files: Request['files']): CarImageUploads => {
-  const uploads: CarImageUploads = {};
+  const getFiles = (field: string): Express.Multer.File[] => Array.isArray(files)
+    ? files.filter((candidate) => candidate.fieldname === field)
+    : files?.[field] ?? [];
+  const cover = parseCarImage(getFiles('image')[0]);
+  const photoFiles = [
+    ...getFiles('photos'),
+    ...LEGACY_CAR_IMAGE_FIELDS.flatMap((field) => getFiles(field))
+  ];
 
-  for (const field of CAR_IMAGE_UPLOAD_FIELDS) {
-    const file = Array.isArray(files)
-      ? files.find((candidate) => candidate.fieldname === field)
-      : files?.[field]?.[0];
-    const parsed = parseCarImage(file);
-    if (parsed) {
-      uploads[field] = parsed;
-    }
+  if (photoFiles.length > MAX_CAR_PHOTOS_PER_REQUEST) {
+    throw new CarImageValidationError(
+      `Add no more than ${MAX_CAR_PHOTOS_PER_REQUEST} gallery photos per save.`,
+      413
+    );
   }
 
-  return uploads;
+  return {
+    ...(cover ? { image: cover } : {}),
+    photos: photoFiles
+      .map((file) => parseCarImage(file))
+      .filter((photo): photo is CarImagePayload => photo !== null)
+  };
 };
 
 export class CarImageStorageService {
   constructor(
     private readonly client: SupabaseClient,
-    private readonly bucket: string
+    private readonly bucket: string,
+    private readonly supabaseUrl: string
   ) {}
 
   async verifyPublicBucket(): Promise<void> {
@@ -122,7 +131,7 @@ export class CarImageStorageService {
     const uploaded = await this.uploadFiles({ image: file });
     const storedImage = uploaded.image;
     if (!storedImage) {
-      throw new CarImageStorageError('The vehicle photo could not be uploaded to secure storage.', 502);
+      throw new CarImageStorageError('The vehicle photo could not be uploaded to public storage.', 502);
     }
     return storedImage;
   }
@@ -131,16 +140,17 @@ export class CarImageStorageService {
     await this.verifyPublicBucket();
 
     const bucket = this.client.storage.from(this.bucket);
-    const uploaded: StoredCarImages = {};
+    const uploaded: StoredCarImages = { photos: [] };
     const uploadedPaths: string[] = [];
 
     try {
-      for (const field of CAR_IMAGE_UPLOAD_FIELDS) {
-        const file = files[field];
-        if (!file) {
-          continue;
-        }
+      const queue: Array<{ field: 'image' | 'photos'; file: CarImagePayload }> = [];
+      if (files.image) {
+        queue.push({ field: 'image', file: files.image });
+      }
+      (files.photos ?? []).forEach((file) => queue.push({ field: 'photos', file }));
 
+      for (const { field, file } of queue) {
         const path = `cars/${randomUUID()}.${FILE_EXTENSION[file.contentType]}`;
         const { error } = await bucket.upload(path, file.data, {
           cacheControl: '31536000',
@@ -150,6 +160,7 @@ export class CarImageStorageService {
         if (error) {
           throw error;
         }
+
         uploadedPaths.push(path);
 
         const { data } = bucket.getPublicUrl(path);
@@ -157,7 +168,12 @@ export class CarImageStorageService {
           throw new Error('No public car image URL was returned.');
         }
 
-        uploaded[field] = { path, url: data.publicUrl };
+        const storedImage = { path, url: data.publicUrl };
+        if (field === 'image') {
+          uploaded.image = storedImage;
+        } else {
+          uploaded.photos.push(storedImage);
+        }
       }
       return uploaded;
     } catch (providerError) {
@@ -193,6 +209,28 @@ export class CarImageStorageService {
       throw new CarImageStorageError('Unlinked vehicle photos could not be removed from storage.', 502, providerError);
     }
   }
+
+  pathsForPublicUrls(urls: string[]): string[] {
+    const supabaseOrigin = new URL(this.supabaseUrl).origin;
+    const bucketPrefix = `/storage/v1/object/public/${encodeURIComponent(this.bucket)}/`;
+
+    return urls.flatMap((url) => {
+      try {
+        const parsedUrl = new URL(url);
+        if (parsedUrl.origin !== supabaseOrigin || !parsedUrl.pathname.startsWith(bucketPrefix)) {
+          return [];
+        }
+
+        const path = decodeURIComponent(parsedUrl.pathname.slice(bucketPrefix.length));
+        if (!path.startsWith('cars/') || path.split('/').some((part) => part === '.' || part === '..')) {
+          return [];
+        }
+        return [path];
+      } catch {
+        return [];
+      }
+    });
+  }
 }
 
 let storageService: CarImageStorageService | undefined;
@@ -226,6 +264,6 @@ export const getCarImageStorageService = (): CarImageStorageService => {
       persistSession: false
     }
   });
-  storageService = new CarImageStorageService(client, bucket);
+  storageService = new CarImageStorageService(client, bucket, url);
   return storageService;
 };

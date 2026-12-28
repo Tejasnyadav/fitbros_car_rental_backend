@@ -26,18 +26,84 @@ const cleanupUnlinkedCarImages = async (
   }
 
   try {
-    await storage.removeFiles(Object.values(images).map((image) => image.path));
+    await storage.removeFiles([
+      ...(images.image ? [images.image.path] : []),
+      ...images.photos.map((image) => image.path)
+    ]);
   } catch (error) {
     console.error('Failed to clean up unlinked car photos:', error);
   }
 };
 
-const hasImageUploads = (uploads: CarImageUploads) => Object.keys(uploads).length > 0;
+const hasImageUploads = (uploads: CarImageUploads) => Boolean(uploads.image || uploads.photos?.length);
+const getAdditionalCarPhotos = (car: {
+  image: string;
+  leftImage: string | null;
+  rightImage: string | null;
+  rearImage: string | null;
+  interiorImage: string | null;
+  galleryImages: string[];
+}) => [...new Set([
+  car.leftImage,
+  car.rightImage,
+  car.rearImage,
+  car.interiorImage,
+  ...(car.galleryImages ?? [])
+].filter((url): url is string => Boolean(url) && url !== car.image))];
+
+const withPublicCarPhotos = <T extends {
+  image: string;
+  leftImage: string | null;
+  rightImage: string | null;
+  rearImage: string | null;
+  interiorImage: string | null;
+  galleryImages: string[];
+}>(car: T) => {
+  const { galleryImages, ...carDetails } = car;
+  return { ...carDetails, photos: getAdditionalCarPhotos(car) };
+};
+
+const parseRemovedCarPhotos = (value: unknown, existingPhotos: string[]): string[] | null => {
+  if (value === undefined) {
+    return [];
+  }
+
+  if (typeof value !== 'string') {
+    return null;
+  }
+
+  let requestedPhotos: unknown;
+  try {
+    requestedPhotos = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(requestedPhotos) || !requestedPhotos.every((url) => typeof url === 'string')) {
+    return null;
+  }
+
+  const uniqueRequestedPhotos = [...new Set(requestedPhotos)];
+  return uniqueRequestedPhotos.every((url) => existingPhotos.includes(url))
+    ? uniqueRequestedPhotos
+    : null;
+};
+
+const cleanupRemovedCarPhotos = async (
+  storage: CarImageStorageService | undefined,
+  urls: string[]
+): Promise<void> => {
+  try {
+    const imageStorage = storage ?? getCarImageStorageService();
+    await imageStorage.removeFiles(imageStorage.pathsForPublicUrls(urls));
+  } catch (error) {
+    console.error('Failed to remove unlinked car photos from storage:', error);
+  }
+};
 
 // Add new car (Admin Only)
 export const createCar = async (req: Request, res: Response) => {
   let imageStorage: CarImageStorageService | undefined;
-  let uploadedImages: StoredCarImages = {};
+  let uploadedImages: StoredCarImages = { photos: [] };
 
   try {
     const { name, type, transmission, pricePerDay, image, status, fuelType = 'Petrol', seatingCapacity = 5, displayOrder = 0 } = req.body;
@@ -66,15 +132,12 @@ export const createCar = async (req: Request, res: Response) => {
         displayOrder: Number(displayOrder),
         pricePerDay: parseFloat(pricePerDay),
         image: uploadedImages.image?.url ?? image,
-        leftImage: uploadedImages.leftImage?.url,
-        rightImage: uploadedImages.rightImage?.url,
-        rearImage: uploadedImages.rearImage?.url,
-        interiorImage: uploadedImages.interiorImage?.url,
+        galleryImages: uploadedImages.photos.map((photo) => photo.url),
         status: status || 'AVAILABLE'
       }
     });
 
-    return res.status(201).json({ message: 'Car added to fleet successfully.', car: newCar });
+    return res.status(201).json({ message: 'Car added to fleet successfully.', car: withPublicCarPhotos(newCar) });
   } catch (error: any) {
     await cleanupUnlinkedCarImages(imageStorage, uploadedImages);
     if (error instanceof CarImageValidationError || error instanceof CarImageStorageError) {
@@ -101,6 +164,7 @@ export const getAllCarsForAdmin = async (req: Request, res: Response) => {
           displayOrder: true,
           pricePerDay: true,
           image: true,
+          galleryImages: true,
           leftImage: true,
           rightImage: true,
           rearImage: true,
@@ -150,7 +214,7 @@ export const getAllCarsForAdmin = async (req: Request, res: Response) => {
       }
 
       return {
-        ...car,
+        ...withPublicCarPhotos(car),
         isAvailable,
         availabilityMessage
       };
@@ -166,7 +230,7 @@ export const getAllCarsForAdmin = async (req: Request, res: Response) => {
 // Update Car (Admin Only)
 export const updateCar = async (req: Request, res: Response) => {
   let imageStorage: CarImageStorageService | undefined;
-  let uploadedImages: StoredCarImages = {};
+  let uploadedImages: StoredCarImages = { photos: [] };
 
   try {
     const { id } = req.params;
@@ -178,6 +242,11 @@ export const updateCar = async (req: Request, res: Response) => {
     }
 
     const imageUploads = parseCarImageUploads(req.files);
+    const existingPhotos = getAdditionalCarPhotos(existingCar);
+    const removedPhotos = parseRemovedCarPhotos(req.body.removedPhotos, existingPhotos);
+    if (!removedPhotos) {
+      return res.status(400).json({ message: 'The selected vehicle photos could not be removed.' });
+    }
     if (fuelType !== undefined && !['Petrol', 'Diesel'].includes(fuelType)) {
       return res.status(400).json({ message: 'Fuel type must be Petrol or Diesel.' });
     }
@@ -204,15 +273,30 @@ export const updateCar = async (req: Request, res: Response) => {
         displayOrder: displayOrder !== undefined ? Number(displayOrder) : existingCar.displayOrder,
         pricePerDay: pricePerDay !== undefined ? parseFloat(pricePerDay) : existingCar.pricePerDay,
         image: uploadedImages.image?.url ?? (image !== undefined ? image : existingCar.image),
-        leftImage: uploadedImages.leftImage?.url ?? existingCar.leftImage,
-        rightImage: uploadedImages.rightImage?.url ?? existingCar.rightImage,
-        rearImage: uploadedImages.rearImage?.url ?? existingCar.rearImage,
-        interiorImage: uploadedImages.interiorImage?.url ?? existingCar.interiorImage,
+        galleryImages: [
+          ...(existingCar.galleryImages ?? []).filter((url) => !removedPhotos.includes(url)),
+          ...uploadedImages.photos.map((photo) => photo.url)
+        ],
+        leftImage: existingCar.leftImage && removedPhotos.includes(existingCar.leftImage)
+          ? null
+          : existingCar.leftImage,
+        rightImage: existingCar.rightImage && removedPhotos.includes(existingCar.rightImage)
+          ? null
+          : existingCar.rightImage,
+        rearImage: existingCar.rearImage && removedPhotos.includes(existingCar.rearImage)
+          ? null
+          : existingCar.rearImage,
+        interiorImage: existingCar.interiorImage && removedPhotos.includes(existingCar.interiorImage)
+          ? null
+          : existingCar.interiorImage,
         status: status !== undefined ? status : existingCar.status
       }
     });
 
-    return res.status(200).json({ message: 'Car details updated successfully.', car: updatedCar });
+    if (removedPhotos.length > 0) {
+      await cleanupRemovedCarPhotos(imageStorage, removedPhotos);
+    }
+    return res.status(200).json({ message: 'Car details updated successfully.', car: withPublicCarPhotos(updatedCar) });
   } catch (error: any) {
     await cleanupUnlinkedCarImages(imageStorage, uploadedImages);
     if (error instanceof CarImageValidationError || error instanceof CarImageStorageError) {
@@ -301,6 +385,7 @@ export const getCarsForUser = async (req: Request, res: Response) => {
         displayOrder: true,
         pricePerDay: true,
         image: true,
+        galleryImages: true,
         leftImage: true,
         rightImage: true,
         rearImage: true,
@@ -314,6 +399,7 @@ export const getCarsForUser = async (req: Request, res: Response) => {
       (first.displayOrder ?? 0) - (second.displayOrder ?? 0)
       || first.pricePerDay - second.pricePerDay
     );
+    const carsWithPhotos = cars.map(withPublicCarPhotos);
 
     // If dates are provided, verify availability against bookings
     if (fromDate && toDate) {
@@ -338,7 +424,7 @@ export const getCarsForUser = async (req: Request, res: Response) => {
       // Overlap formula: start <= booking.toDate AND end >= booking.fromDate
       const overlappingBookings = await prisma.booking.findMany({
         where: {
-          carId: { in: cars.map(car => car.id) },
+          carId: { in: carsWithPhotos.map(car => car.id) },
           ...getReservationOverlapWhere(start, end)
         },
         select: {
@@ -349,7 +435,7 @@ export const getCarsForUser = async (req: Request, res: Response) => {
       // Map unique unavailable car IDs
       const bookedCarIds = new Set(overlappingBookings.map(b => b.carId));
 
-      const carsWithAvailability = cars.map(car => ({
+      const carsWithAvailability = carsWithPhotos.map(car => ({
         ...car,
         isAvailable: !bookedCarIds.has(car.id),
         availabilityMessage: bookedCarIds.has(car.id) 
@@ -361,7 +447,7 @@ export const getCarsForUser = async (req: Request, res: Response) => {
     }
 
     // Without a rental period, availability cannot be confirmed.
-    const carsWithAvailability = cars.map(car => ({
+    const carsWithAvailability = carsWithPhotos.map(car => ({
       ...car,
       availabilityMessage: 'Select dates to verify availability'
     }));
